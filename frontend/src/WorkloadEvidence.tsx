@@ -1,0 +1,123 @@
+import { useState } from 'react';
+import { Alert, Button, Chip } from '@mui/material';
+import { FileSearch, RefreshCw } from 'lucide-react';
+import { artifactPath, describeError, request } from './api';
+import type { DemandCase, PlanInputs } from './assessmentModel';
+
+type Source = {
+  kind: 'brief' | 'artifact';
+  file_name: string;
+  locator: Record<string, unknown>;
+  status: string;
+  reference_id: string | null;
+  artifact_id?: string;
+  excerpt: string;
+};
+type Choice = { id: string; path: string; value: number; status: string; sources: Source[] };
+type Field = { path: string; label: string; units: string; options: Choice[]; reason: string };
+type Proposal = {
+  fields: Field[]; capabilities: string[]; missing_expected: string[]; source_review_limited: boolean;
+};
+export type WorkloadEvidenceLink = {
+  label: string; units: string; sources: Source[]; suggested_value: number; value: number;
+  status: 'accepted' | 'overridden';
+};
+
+function SourceExcerpt({ source, workspaceId }: { source: Source; workspaceId: string }) {
+  const location = Object.entries(source.locator).filter(([key]) => key !== 'bbox')
+    .map(([key, value]) => `${key} ${String(value)}`).join(' · ');
+  return <li className="workload-source">
+    <div>
+      {source.artifact_id ? <a href={`${artifactPath(workspaceId)}/${source.artifact_id}/content`}>{source.file_name}</a> :
+        <strong>{source.file_name}</strong>}
+      <span> · {location} · {source.status.replaceAll('_', ' ')}</span>
+    </div>
+    <blockquote>{source.excerpt}</blockquote>
+  </li>;
+}
+
+export function WorkloadEvidence({ workspaceId, versionId, inputs, onApply, evidence, readOnly }: {
+  workspaceId: string; versionId: string; inputs: PlanInputs;
+  onApply: (draft: PlanInputs, selections: Record<string, string>) => void;
+  evidence?: Record<string, WorkloadEvidenceLink>; readOnly: boolean;
+}) {
+  const [proposal, setProposal] = useState<Proposal>();
+  const [chosen, choose] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const count = Object.values(chosen).filter(Boolean).length;
+
+  async function generate() {
+    setBusy(true); setError(''); setNotice('');
+    try {
+      setProposal(await request<Proposal>(`/api/v1/workspaces/${workspaceId}/versions/${versionId}/workload-proposal`));
+      choose({});
+    } catch (e) { setError(describeError(e)); } finally { setBusy(false); }
+  }
+
+  function apply() {
+    if (!proposal || readOnly) return;
+    const selected: Record<string, string> = {};
+    const cases = inputs.cases.map((item) => ({ ...item }));
+    for (const field of proposal.fields) {
+      const choice = field.options.find((option) => option.id === chosen[field.path]);
+      if (!choice) continue;
+      const [scenario, attribute] = field.path.split('.');
+      const demand = cases.find((item) => item.name === scenario);
+      if (demand && attribute !== 'name' && Object.hasOwn(demand, attribute)) {
+        demand[attribute as Exclude<keyof DemandCase, 'name'>] = choice.value;
+        selected[field.path] = choice.id;
+      }
+    }
+    onApply({ ...inputs, cases }, selected);
+    setNotice(`${Object.keys(selected).length} values applied to the draft. Review the demand cases and calculate to save them.`);
+  }
+
+  return <section className="glass-panel panel-body assessment-panel">
+    <div className="workload-proposal-heading">
+      <div><h2>Evidence-backed workload proposal</h2>
+        <p>Find explicitly labelled workload values in the solution brief and uploaded citations.</p></div>
+      <Button startIcon={proposal ? <RefreshCw size={16} /> : <FileSearch size={16} />}
+        variant="outlined" disabled={busy} onClick={generate}>
+        {busy ? 'Reading evidence…' : proposal ? 'Refresh proposals' : 'Propose from evidence'}
+      </Button>
+    </div>
+    {error && <Alert severity="error">{error}</Alert>}
+    {notice && <Alert severity="success">{notice}</Alert>}
+    {proposal && <>
+      {proposal.capabilities.length > 0 && <div className="workload-capabilities" aria-label="Capabilities suggested from solution brief">
+        {proposal.capabilities.map((item) => <Chip size="small" key={item} label={item} />)}</div>}
+      {proposal.missing_expected.length > 0 && <Alert severity="info">Expected values still need input or evidence: {proposal.missing_expected.join(', ')}.</Alert>}
+      {proposal.source_review_limited && <Alert severity="info">The scan used the first 500 matching references, with reviewed references first.</Alert>}
+      {proposal.fields.length === 0 && <p className="empty">No supported workload metrics were found in these sources.</p>}
+      <div className="workload-proposals">
+        {proposal.fields.map((field) => <fieldset className="workload-field" key={field.path}>
+          <legend>{field.label} · {field.path.split('.')[0]}</legend>
+          <p>{field.reason}</p>
+          {field.options.map((option, index) => <div className="workload-choice" key={option.id}>
+            <input type="radio" name={field.path} id={option.id} checked={chosen[field.path] === option.id}
+              disabled={readOnly} onChange={() => choose((previous) => ({ ...previous, [field.path]: option.id }))} />
+            <div><label htmlFor={option.id}><strong>{option.value} {field.units}</strong> · {option.status.replaceAll('_', ' ')}</label>
+              <details><summary>View source {index + 1}</summary>
+                <ul>{option.sources.map((source, i) => <SourceExcerpt key={`${source.reference_id ?? 'brief'}-${i}`}
+                  source={source} workspaceId={workspaceId} />)}</ul>
+              </details>
+            </div>
+          </div>)}
+          {!readOnly && chosen[field.path] && <Button size="small" onClick={() =>
+            choose((previous) => ({ ...previous, [field.path]: '' }))}>Clear choice</Button>}
+        </fieldset>)}
+      </div>
+      {!readOnly && <Button variant="contained" disabled={!count || busy} onClick={apply}>Apply selected values ({count})</Button>}
+    </>}
+    {evidence && Object.keys(evidence).length > 0 && <details className="saved-workload-evidence">
+      <summary>Saved workload citations ({Object.keys(evidence).length})</summary>
+      <ul>{Object.entries(evidence).map(([path, value]) => <li key={path}>
+        <strong>{value.label}</strong> · {path.split('.')[0]} · {value.value} {value.units} · {value.status}
+        <ul>{value.sources.map((source, i) => <SourceExcerpt key={`${source.reference_id ?? 'brief'}-${i}`}
+          source={source} workspaceId={workspaceId} />)}</ul>
+      </li>)}</ul>
+    </details>}
+  </section>;
+}
