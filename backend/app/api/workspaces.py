@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 from enum import Enum
 import json
 import re
-from uuid import UUID
+from uuid import UUID, uuid5
 
 import strawberry
 from fastapi import Request
@@ -14,6 +14,9 @@ from strawberry.scalars import JSON
 
 from app.api.auth import ACCESS_COOKIE
 from app.core.security import Forbidden, Role, Unauthenticated, WorkspaceNotFound, active_user, read_token
+from app.evidence.jobs import queue_job, queue_public_evidence
+from app.evidence.knowledge import advance_evidence
+from app.evidence.ssrf_guard import public_url
 
 
 class WorkspaceContext(BaseContext):
@@ -204,6 +207,22 @@ class Query:
 @strawberry.type
 class Mutation:
     @strawberry.mutation
+    async def rename_workspace(self, info: strawberry.Info[WorkspaceContext, None],
+                               workspace_id: UUID, name: str) -> str:
+        name = name.strip()
+        if not 1 <= len(name) <= 150:
+            raise GraphQLError("Enter a workspace name of 1–150 characters")
+        ctx = info.context
+        async with ctx.authorized_db(write=True) as (db, user_id):
+            await ctx.role(db, user_id, workspace_id, Role.contributor)
+            await db.execute(text("SELECT id FROM workspaces WHERE id = :id FOR UPDATE"), {"id": workspace_id})
+            await ctx.role(db, user_id, workspace_id, Role.contributor)
+            await db.execute(text("""UPDATE workspaces SET name = :name,
+                              name_is_auto_generated = false, updated_at = now() WHERE id = :id"""),
+                             {"id": workspace_id, "name": name})
+        return name
+
+    @strawberry.mutation
     async def fork_assessment_version(self, info: strawberry.Info[WorkspaceContext, None],
                                       workspace_id: UUID, version_id: UUID) -> AssessmentVersion:
         ctx = info.context
@@ -223,8 +242,47 @@ class Mutation:
                  "parent": source.id, "step": source.current_step, "state": json.dumps(source.dag_state),
                  "user_id": user_id},
             )
+            target = rows.one()
+            params = {"wid": workspace_id, "source": source.id, "target": target.id}
+            await db.execute(text("""
+                INSERT INTO version_evidence (workspace_id, version_id, artifact_id)
+                SELECT ve.workspace_id, :target, ve.artifact_id
+                FROM version_evidence ve JOIN evidence_artifacts a ON a.id = ve.artifact_id AND a.workspace_id = ve.workspace_id
+                WHERE ve.workspace_id = :wid AND ve.version_id = :source AND a.processing_status = 'succeeded'
+            """), params)
+            snapshot = (await db.execute(text("""
+                INSERT INTO okf_snapshots (workspace_id, version_id, revision, storage_id, graph)
+                SELECT s.workspace_id, :target, s.revision, s.storage_id, s.graph FROM okf_snapshots s
+                JOIN assessment_versions v ON v.id = s.version_id AND v.workspace_id = s.workspace_id
+                WHERE s.workspace_id = :wid AND s.version_id = :source AND s.revision = v.evidence_revision
+                RETURNING revision, storage_id
+            """), params)).one_or_none()
+            if snapshot is not None:
+                storage_id = uuid5(target.id, str(snapshot.storage_id))
+                blob = await ctx.state.storage.read(workspace_id, snapshot.storage_id)
+                await ctx.state.storage.put(workspace_id, storage_id, blob)
+                await db.execute(text("""
+                    UPDATE okf_snapshots SET storage_id = :storage
+                    WHERE workspace_id = :wid AND version_id = :target AND revision = :revision
+                """), {**params, "revision": snapshot.revision, "storage": storage_id})
+                await db.execute(text("""
+                    UPDATE assessment_versions SET evidence_revision = :revision, okf_bundle_uri = :uri
+                    WHERE workspace_id = :wid AND id = :target
+                """), {**params, "revision": snapshot.revision, "uri": f"{workspace_id}/{storage_id}"})
+                await queue_job(db, workspace_id, target.id, user_id, "graph_projection", revision=snapshot.revision)
+            else:
+                target.dag_state.get("step2", {}).pop("knowledge", None)
+                target.dag_state.get("step3", {}).pop("graph_recommendation", None)
+                target.dag_state["enterprise_profile"] = {}
+                await db.execute(text("UPDATE assessment_versions SET dag_state = CAST(:dag AS jsonb) WHERE id = :target"),
+                                 {"dag": json.dumps(target.dag_state), "target": target.id})
+                has_evidence = await db.scalar(text("""
+                    SELECT EXISTS (SELECT 1 FROM version_evidence WHERE workspace_id = :wid AND version_id = :target)
+                """), params)
+                if has_evidence:
+                    await advance_evidence(db, workspace_id, target.id, user_id)
             await db.execute(text("UPDATE workspaces SET updated_at = now() WHERE id = :id"), {"id": workspace_id})
-            return version_view(rows.one())
+            return version_view(target)
 
     @strawberry.mutation
     async def save_solution_intake(self, info: strawberry.Info[WorkspaceContext, None],
@@ -263,9 +321,10 @@ class Mutation:
             version = await editable_version(ctx, db, user_id, workspace_id, version_id)
             require_draft(version)
             claim = await db.scalar(
-                text("""SELECT extracted_claim FROM evidence_references
-                        WHERE id = :id AND workspace_id = :wid"""),
-                {"id": reference_id, "wid": workspace_id},
+                text("""SELECT r.extracted_claim FROM evidence_references r JOIN version_evidence ve
+                          ON ve.workspace_id = r.workspace_id AND ve.artifact_id = r.artifact_id
+                        WHERE r.id = :id AND r.workspace_id = :wid AND ve.version_id = :version"""),
+                {"id": reference_id, "wid": workspace_id, "version": version_id},
             )
             if claim is None:
                 raise GraphQLError("Evidence reference not found", extensions={"code": "NOT_FOUND"})
@@ -295,7 +354,9 @@ class Mutation:
                      "previous": json.dumps(previous.get("value", claim.get("value"))),
                      "current": json.dumps(value), "rationale": rationale.strip(), "uid": user_id},
                 )
-            return await save_state(db, version, 2)
+            saved = await save_state(db, version, 2)
+            await advance_evidence(db, workspace_id, version_id, user_id)
+            return saved
 
     @strawberry.mutation
     async def create_workspace(
@@ -309,6 +370,11 @@ class Mutation:
             raise GraphQLError("Invalid workspace input", extensions={"code": "BAD_USER_INPUT"})
         if len(website or "") > 2048:
             raise GraphQLError("Website URL exceeds 2048 characters", extensions={"code": "BAD_USER_INPUT"})
+        if website:
+            try:
+                website = public_url(website).geturl()
+            except ValueError as exc:
+                raise GraphQLError("Enter a valid public HTTP or HTTPS website", extensions={"code": "BAD_USER_INPUT"}) from exc
         name = supplied_name or " ".join(solution.split())[:80]
         ctx = info.context
         async with ctx.authorized_db(write=True) as (db, user_id):
@@ -328,7 +394,7 @@ class Mutation:
             )
             version_id = await db.scalar(
                 text("""INSERT INTO assessment_versions (workspace_id, version_label, dag_state, created_by)
-                        VALUES (:wid, 'v1.0', jsonb_build_object('step1',
+                        VALUES (:wid, 'v1.0', jsonb_build_object('enterprise_profile', '{}'::jsonb, 'step1',
                             jsonb_build_object('desired_solution', jsonb_build_object(
                                 'value', CAST(:solution AS text), 'units', 'text',
                                 'status', 'user_overridden', 'source_ref_ids', '[]'::jsonb,
@@ -336,12 +402,8 @@ class Mutation:
                         RETURNING id"""),
                 {**params, "solution": solution},
             )
-            if org_name or website:
-                await db.execute(
-                    text("""INSERT INTO job_runs (workspace_id, version_id, job_type, created_by)
-                            VALUES (:wid, :vid, 'public_enrichment', :uid)"""),
-                    {**params, "vid": version_id},
-                )
+            if website:
+                await queue_public_evidence(db, row.id, version_id, user_id, website)
         return workspace_view(row, "admin", version_id)
 
     @strawberry.mutation

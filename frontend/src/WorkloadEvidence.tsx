@@ -15,8 +15,14 @@ type Source = {
 };
 type Choice = { id: string; path: string; value: number; status: string; sources: Source[] };
 type Field = { path: string; label: string; units: string; options: Choice[]; reason: string };
+export type GraphRecommendation = {
+  model_stack: string | null; hosting_track: string | null; service_scopes: string[];
+  missing_metrics: string[]; source_review_limited: boolean;
+  ranges: Record<string, { range_low: number | null; range_high: number | null; basis: string }>;
+};
 type Proposal = {
   fields: Field[]; capabilities: string[]; missing_expected: string[]; source_review_limited: boolean;
+  graph_recommendation?: GraphRecommendation;
 };
 export type WorkloadEvidenceLink = {
   label: string; units: string; sources: Source[]; suggested_value: number; value: number;
@@ -90,6 +96,17 @@ export function WorkloadEvidence({ workspaceId, versionId, inputs, onApply, evid
         {proposal.capabilities.map((item) => <Chip size="small" key={item} label={item} />)}</div>}
       {proposal.missing_expected.length > 0 && <Alert severity="info">Expected values still need input or evidence: {proposal.missing_expected.join(', ')}.</Alert>}
       {proposal.source_review_limited && <Alert severity="info">The scan used the first 500 matching references, with reviewed references first.</Alert>}
+      {proposal.graph_recommendation && <details open>
+        <summary>Knowledge graph recommendations</summary>
+        <GraphRecommendationSummary suggested={proposal.graph_recommendation} />
+        {Object.keys(proposal.graph_recommendation.ranges).length > 0 && <div className="table-scroll"><table>
+          <thead><tr><th>Demand input</th><th>Range</th><th>Basis</th></tr></thead>
+          <tbody>{Object.entries(proposal.graph_recommendation.ranges).map(([path, range]) => <tr key={path}>
+            <td>{path.replaceAll(/[_\.]/g, ' ')}</td>
+            <td>{range.range_low === null || range.range_high === null ? 'Needs evidence' : `${range.range_low}–${range.range_high}`}</td>
+            <td>{range.basis}</td>
+          </tr>)}</tbody></table></div>}
+      </details>}
       {proposal.fields.length === 0 && <p className="empty">No supported workload metrics were found in these sources.</p>}
       <div className="workload-proposals">
         {proposal.fields.map((field) => <fieldset className="workload-field" key={field.path}>
@@ -120,4 +137,13 @@ export function WorkloadEvidence({ workspaceId, versionId, inputs, onApply, evid
       </li>)}</ul>
     </details>}
   </section>;
+}
+
+export function GraphRecommendationSummary({ suggested }: { suggested: GraphRecommendation }) {
+  return <>
+    {suggested.service_scopes.length > 0 && <p>Service scopes · {suggested.service_scopes.map((value) => value.replaceAll('_', ' ')).join(', ')}</p>}
+    {suggested.model_stack && <p>{suggested.model_stack}</p>}
+    {suggested.hosting_track === 'self_hosted' && <p>Documented placement policy indicates self-managed hosting. Confirm eligibility in Step 5.</p>}
+    {suggested.source_review_limited && <p>The knowledge compilation used a bounded sample of source excerpts.</p>}
+  </>;
 }

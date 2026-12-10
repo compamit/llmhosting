@@ -1,12 +1,16 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import type { ChangeEvent, FormEvent, ReactNode } from 'react';
 import { Alert, Button, Checkbox, Chip, FormControlLabel, TextField } from '@mui/material';
 import { ArrowRight, Box, Download, Layers3, Plus, ShieldCheck, UploadCloud } from 'lucide-react';
 import { describeError, jsonPost, request } from './api';
-import { WorkloadEvidence } from './WorkloadEvidence';
+import { GraphRecommendationSummary, WorkloadEvidence } from './WorkloadEvidence';
+import type { GraphRecommendation } from './WorkloadEvidence';
 import type { Version, Workspace } from './api';
 import { currency, formatNumber, gateNames, labels, startingInputs } from './assessmentModel';
 import type { Assessment, Benchmark, DemandCase, Mode, PlanInputs, Price, Readiness, Result } from './assessmentModel';
+
+const Cluster3DView = lazy(() => import('./components/Cluster3DView'));
+const ScenarioDiffView = lazy(() => import('./components/ScenarioDiffView'));
 
 type NumericOptions = { min?: number; max?: number; step?: number | string };
 
@@ -59,13 +63,17 @@ function Topology({ result, mode }: { result: Result; mode: Mode }) {
       <Button startIcon={<Layers3 size={16} />} aria-pressed={view === 'Isometric'}
         onClick={() => setView('Isometric')}>Isometric topology</Button>
     </div>
-    <div className={`topology-grid ${view === 'Isometric' ? 'topology-iso' : ''}`}>
+    {view === 'Isometric' ? <Suspense fallback={<p role="status">Loading topology…</p>}>
+      <Cluster3DView result={result} mode={mode} />
+    </Suspense> : <>
+    <div className="topology-grid">
       {nodes.map((node, index) => <button type="button" key={`${node.name}-${index}`}
         aria-pressed={selected === index} className="topology-node" onClick={() => setSelected(index)}>
         <Box size={22} /><span>{node.name}</span>
       </button>)}
     </div>
     <div className="topology-detail"><strong>{nodes[selected]?.name}</strong><span>{nodes[selected]?.detail}</span></div>
+    </>}
   </div>;
 }
 
@@ -218,9 +226,9 @@ function AssessmentEditor({ step, draft, setDraft, saved, onSave, busy, readOnly
   </>;
 }
 
-function ReadinessControls({ endpoint, version, saved, readOnly, admin, step, versions, onApproval }: {
+function ReadinessControls({ endpoint, version, saved, readOnly, admin, step, versions, onApproval, comparisonOnly }: {
   endpoint: string; version: Version; saved: Assessment; readOnly: boolean; admin: boolean; step: number;
-  versions: Version[]; onApproval: () => void;
+  versions: Version[]; onApproval: () => void; comparisonOnly?: boolean;
 }) {
   const [benchmarks, setBenchmarks] = useState<Benchmark[]>([]);
   const [prices, setPrices] = useState<Price[]>([]);
@@ -346,6 +354,31 @@ function ReadinessControls({ endpoint, version, saved, readOnly, admin, step, ve
   const otherCost = otherExpected?.monthly_usd;
   const gatesPassed = Object.values(readiness?.gates ?? {}).filter(Boolean).length;
   const selectedBenchmark = saved.approval?.checklist.measurements ?? readiness?.measurements ?? [];
+  useEffect(() => {
+    if (readiness) window.dispatchEvent(new CustomEvent('assessment-readiness', {
+      detail: { version: version.id, readiness },
+    }));
+  }, [readiness, version.id, gatesPassed]);
+
+  const scenarioPicker = <Selection label="Compare with scenario" value={comparisonId} onChange={setComparisonId}>
+    <option value="">Select another scenario</option>
+    {versions.filter((item) => item.id !== version.id).map((item) =>
+      <option key={item.id} value={item.id}>{item.versionLabel}</option>)}
+  </Selection>;
+  if (comparisonOnly) return <>
+    {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
+    {scenarioPicker}
+    {comparison && !comparison.plan && <Alert severity="info">Save an assessment in {comparison.label} to compare it.</Alert>}
+    {comparison?.plan?.stale && <Alert severity="warning">The comparison scenario uses an older evidence or intake revision.</Alert>}
+    <Suspense fallback={<p role="status">Loading scenario comparison…</p>}>
+      <ScenarioDiffView result={result} other={otherResult} label={version.versionLabel} otherLabel={comparison?.label}
+        inputs={plan.inputs} otherInputs={comparison?.plan?.inputs}
+        burst={selectedBenchmark.find((item) => item.scenario === 'burst')?.p95_ttft_ms}
+        otherBurst={comparison?.approval?.checklist.measurements.find((item) => item.scenario === 'burst')?.p95_ttft_ms}
+        gatesPassed={gatesPassed}
+        otherGatesPassed={comparison?.approval ? Object.values(comparison.approval.checklist.gates).filter(Boolean).length : undefined} />
+    </Suspense>
+  </>;
 
   return <>
     {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
@@ -391,11 +424,7 @@ function ReadinessControls({ endpoint, version, saved, readOnly, admin, step, ve
       </div>
       <div className="assessment-columns">
         <Panel title="Scenario diff and lifecycle cost">
-          <Selection label="Compare with scenario" value={comparisonId} onChange={setComparisonId}>
-            <option value="">Select another scenario</option>
-            {versions.filter((item) => item.id !== version.id).map((item) =>
-              <option key={item.id} value={item.id}>{item.versionLabel}</option>)}
-          </Selection>
+          {scenarioPicker}
           {comparison && !comparison.plan && <Alert severity="info">Save an assessment in {comparison.label} to compare it.</Alert>}
           <CostCurve first={expected?.cumulative_usd} second={otherExpected?.cumulative_usd}
             firstLabel={version.versionLabel} secondLabel={comparison?.label} />
@@ -492,8 +521,8 @@ const headings: Record<number, [string, string]> = {
   8: ['Lifecycle TCO & Approval', 'Compare deployment scenarios, export the proposal, and validate readiness.'],
 };
 
-export function AssessmentWorkspace({ workspace, version, versions, step }: {
-  workspace: Workspace; version: Version; versions: Version[]; step: number;
+export function AssessmentWorkspace({ workspace, version, versions, step, view }: {
+  workspace: Workspace; version: Version; versions: Version[]; step: number; view?: 'topology' | 'diff';
 }) {
   const endpoint = `/api/v1/workspaces/${workspace.id}`;
   const resource = `${endpoint}/versions/${version.id}/assessment`;
@@ -504,7 +533,11 @@ export function AssessmentWorkspace({ workspace, version, versions, step }: {
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [selectedEvidence, setSelectedEvidence] = useState<Record<string, string>>({});
-  const [title, description] = headings[step];
+  const [modelAdvice, setModelAdvice] = useState<GraphRecommendation>();
+  const [title, description] = view === 'topology'
+    ? ['3D Topology', 'Inspect the infrastructure components in the saved deployment scenario.']
+    : view === 'diff' ? ['Scenario Diff', 'Compare the saved scenarios using their available cost and performance evidence.']
+    : headings[step];
   const readOnly = workspace.role === 'reader';
   const reload = async () => {
     const loaded = await request<Assessment>(resource);
@@ -518,6 +551,14 @@ export function AssessmentWorkspace({ workspace, version, versions, step }: {
     }, (e) => { if (active) setError(describeError(e)); });
     return () => { active = false; };
   }, [resource]);
+  useEffect(() => {
+    if (step !== 5) return;
+    const controller = new AbortController();
+    request<{ graph_recommendation?: GraphRecommendation }>(`${endpoint}/versions/${version.id}/workload-proposal`,
+      { signal: controller.signal })
+      .then((record) => { if (!controller.signal.aborted) setModelAdvice(record.graph_recommendation); }, () => {});
+    return () => controller.abort();
+  }, [endpoint, step, version.id]);
   async function save(event: FormEvent) {
     event.preventDefault(); setBusy(true); setError(''); setMessage('');
     try {
@@ -526,10 +567,11 @@ export function AssessmentWorkspace({ workspace, version, versions, step }: {
         selected_proposals: Object.values(selectedEvidence),
       }));
       setSaved(next); setSelectedEvidence({}); setMessage(`Calculated and saved revision ${next.plan?.revision}.`);
+      window.dispatchEvent(new Event('assessment-saved'));
     } catch (e) { setError(describeError(e)); } finally { setBusy(false); }
   }
   return <section>
-    <div className="page-heading"><div><h1>{step}. {title}</h1><p>{description}</p></div>
+    <div className="page-heading"><div><h1>{!view && `${step}. `}{title}</h1><p>{description}</p></div>
       {saved?.approval && <Chip label="Approved" color="success" />}
     </div>
     {error && <Alert severity="error" onClose={() => setError('')}>{error}
@@ -543,11 +585,23 @@ export function AssessmentWorkspace({ workspace, version, versions, step }: {
     {step === 3 && Object.keys(selectedEvidence).length > 0 && <Button onClick={() => setSelectedEvidence({})}>
       Keep draft values and clear newly applied citation links
     </Button>}
-    {saved ? (step <= 6 ?
+    {step === 5 && modelAdvice && (modelAdvice.model_stack || modelAdvice.hosting_track) &&
+      <Panel title="Model stack from enterprise evidence">
+        <GraphRecommendationSummary suggested={modelAdvice} />
+        {!readOnly && !saved?.approval && modelAdvice.hosting_track === 'self_hosted' && draft.mode !== 'self_hosted' &&
+          <Button variant="outlined" onClick={() => setDraft({ ...draft, mode: 'self_hosted', availability_confirmed: false })}>
+            Use self-managed hosting in draft
+          </Button>}
+      </Panel>}
+    {saved ? (view === 'topology' ?
+      saved.plan && !saved.plan.stale ? <Suspense fallback={<p role="status">Loading topology…</p>}>
+        <Cluster3DView result={saved.plan.result} mode={saved.plan.inputs.mode} />
+      </Suspense> : <Alert severity="info">Calculate and save a current sizing plan in Step 6 to view the topology.</Alert>
+      : step <= 6 ?
       <AssessmentEditor step={step} draft={draft} setDraft={setDraft} saved={saved}
         onSave={save} busy={busy} readOnly={readOnly} /> :
       saved.plan && !saved.plan.stale ? <ReadinessControls endpoint={endpoint} version={version} saved={saved} readOnly={readOnly}
-        admin={workspace.role === 'admin'} step={step} versions={versions}
+        admin={workspace.role === 'admin'} step={step} versions={versions} comparisonOnly={view === 'diff'}
         onApproval={() => { reload().catch((e) => setError(describeError(e))); }} /> :
         <Alert severity="info">Calculate and save a scenario in Steps 3–6 before validation or export.</Alert>) :
       !error && <p role="status">Loading scenario…</p>}

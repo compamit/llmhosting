@@ -1,7 +1,8 @@
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +25,25 @@ class Settings(BaseSettings):
     allowed_origins: list[str] = Field(default_factory=list)
     storage_backend: str = "local"
     storage_root: Path = Path("data/evidence")
+    graph_backend: Literal["postgres", "neo4j"] = "postgres"
+    neo4j_uri: str = "bolt://127.0.0.1:7687"
+    neo4j_user: str = "neo4j"
+    neo4j_password: SecretStr | None = None
+    neo4j_database: str = "neo4j"
+    knowledge_llm_model: str | None = None
+    knowledge_llm_api_key: SecretStr | None = None
+
+    @model_validator(mode="after")
+    def validate_graph_credentials(self):
+        if self.graph_backend == "neo4j" and (
+            self.neo4j_password is None or not self.neo4j_password.get_secret_value().strip()
+        ):
+            raise ValueError("NEO4J_PASSWORD is required when GRAPH_BACKEND=neo4j")
+        if self.knowledge_llm_model and (
+            self.knowledge_llm_api_key is None or not self.knowledge_llm_api_key.get_secret_value().strip()
+        ):
+            raise ValueError("KNOWLEDGE_LLM_API_KEY is required when KNOWLEDGE_LLM_MODEL is set")
+        return self
 
     @field_validator("jwt_secret")
     @classmethod

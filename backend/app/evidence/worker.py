@@ -3,28 +3,35 @@ import hashlib
 import json
 from pathlib import PurePath
 
+import httpx
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import Settings
 from app.core.security import Forbidden, Role, WorkspaceNotFound, WorkspacePolicy
 from app.core.storage import create_storage
-from app.evidence.extract import extract
+from app.evidence.crawler import crawl_site
+from app.evidence.extract import extract, profile_tables
+from app.evidence.graph_store import create_graph_store
 from app.evidence.jobs import record_event
+from app.evidence.knowledge import advance_evidence, prepare_synthesis, project_graph, publish_synthesis
 
 
-async def take_job(engine):
+async def take_job(engine, *, knowledge):
     async with engine.begin() as db:
         row = (await db.execute(text("""
-            SELECT j.id, j.workspace_id, j.artifact_id, j.created_by, j.attempt_count, j.max_attempts,
-                   a.file_name, a.sha256_checksum
-            FROM job_runs j JOIN evidence_artifacts a
+            SELECT j.id, j.workspace_id, j.version_id, j.artifact_id, j.created_by, j.attempt_count,
+                   j.max_attempts, j.job_type, j.base_revision, a.file_name, a.sha256_checksum, a.source_url
+            FROM job_runs j LEFT JOIN evidence_artifacts a
                 ON a.workspace_id = j.workspace_id AND a.id = j.artifact_id
-            WHERE j.job_type = 'artifact_extraction'
+            WHERE ((j.job_type = 'artifact_extraction' AND a.id IS NOT NULL)
+                   OR (:knowledge AND (j.job_type IN ('okf_synthesis', 'graph_projection')
+                       OR (j.job_type = 'public_enrichment' AND a.source_url IS NOT NULL))))
               AND (j.status IN ('queued', 'retrying')
                    OR (j.status = 'running' AND j.lease_until <= now()))
-            ORDER BY j.created_at, j.id FOR UPDATE OF j SKIP LOCKED LIMIT 1
-            """))).one_or_none()
+            ORDER BY (j.job_type IN ('okf_synthesis', 'graph_projection')), j.created_at, j.id
+            FOR UPDATE OF j SKIP LOCKED LIMIT 1
+            """), {"knowledge": knowledge})).one_or_none()
         if row is None:
             return None
         if row.attempt_count >= row.max_attempts:
@@ -62,25 +69,40 @@ async def record_failure(db, job, error, *, retry):
     await record_event(db, job.id, "progress" if retry else "error", {"status": status, "code": error})
 
 
-async def process_one(engine, storage, policy=None) -> bool:
+async def process_one(engine, storage, policy=None, *, graph_store=None, settings=None) -> bool:
     policy = policy or WorkspacePolicy()
-    job = await take_job(engine)
+    job = await take_job(engine, knowledge=graph_store is not None)
     if job is None:
         return False
     error = None
     retryable = False
+    profiles = []
+    extracted = []
+    prepared = None
     try:
         async with engine.connect() as db:
             await policy.require(db, job.created_by, job.workspace_id, Role.contributor)
-        data = await storage.read(job.workspace_id, job.artifact_id)
-        if hashlib.sha256(data).hexdigest() != job.sha256_checksum:
-            error = "STORAGE_CHECKSUM_MISMATCH"
-        else:
-            extracted = await asyncio.to_thread(extract, PurePath(job.file_name).suffix.lower(), data)
+        if job.job_type == "artifact_extraction":
+            data = await storage.read(job.workspace_id, job.artifact_id)
+            if hashlib.sha256(data).hexdigest() != job.sha256_checksum:
+                error = "STORAGE_CHECKSUM_MISMATCH"
+            else:
+                suffix = PurePath(job.file_name).suffix.lower()
+                extracted = await asyncio.to_thread(extract, suffix, data)
+                if suffix in {".csv", ".xlsx"}:
+                    profiles = await asyncio.to_thread(profile_tables, extracted)
+        elif job.job_type == "public_enrichment":
+            async with asyncio.timeout(150):
+                extracted = await crawl_site(job.source_url)
+        elif job.job_type == "okf_synthesis":
+            async with asyncio.timeout(180):
+                prepared = await prepare_synthesis(engine, job, settings)
     except (Forbidden, WorkspaceNotFound):
         error = "WORKSPACE_ACCESS_REVOKED"
-    except OSError:
+    except (OSError, httpx.TransportError, TimeoutError):
         error, retryable = "EVIDENCE_READ_FAILED", True
+    except httpx.HTTPStatusError as exc:
+        error, retryable = "SYNTHESIS_PROVIDER_FAILED", exc.response.status_code in {429, 500, 502, 503, 504}
     except Exception:
         error = "EXTRACTION_FAILED"
 
@@ -92,6 +114,16 @@ async def process_one(engine, storage, policy=None) -> bool:
         )
         if owner is None:
             return True
+        if job.version_id is not None:
+            await db.execute(text("SELECT id FROM workspaces WHERE id = :id FOR UPDATE"), {"id": job.workspace_id})
+            version = (await db.execute(text("""
+                SELECT v.evidence_revision, v.dag_state, EXISTS
+                  (SELECT 1 FROM approval_events a WHERE a.version_id = v.id) AS approved
+                FROM assessment_versions v WHERE v.workspace_id = :ws AND v.id = :ver
+                FOR NO KEY UPDATE
+            """), {"ws": job.workspace_id, "ver": job.version_id})).one_or_none()
+        else:
+            version = None
         if error is None:
             try:
                 await policy.require(db, job.created_by, job.workspace_id, Role.contributor)
@@ -100,6 +132,29 @@ async def process_one(engine, storage, policy=None) -> bool:
         if error is not None:
             retry = retryable and job.attempt_count + 1 < job.max_attempts
             await record_failure(db, job, error, retry=retry)
+            return True
+        if job.artifact_id is not None and version is not None and version.approved:
+            await record_failure(db, job, "SCENARIO_APPROVED", retry=False)
+            return True
+        elif job.base_revision is not None and (
+            version is None or version.evidence_revision != job.base_revision
+            or (version.approved and job.job_type == "okf_synthesis")
+        ):
+            await complete_job(db, job, {"outcome": "superseded"})
+            return True
+        if job.job_type in {"okf_synthesis", "graph_projection"}:
+            try:
+                async with db.begin_nested():
+                    if job.job_type == "okf_synthesis":
+                        await publish_synthesis(db, storage, job, version, prepared)
+                    else:
+                        async with asyncio.timeout(45):
+                            await project_graph(db, graph_store, job)
+            except Exception:
+                await record_failure(db, job, "KNOWLEDGE_PUBLISH_FAILED",
+                                     retry=job.attempt_count + 1 < job.max_attempts)
+                return True
+            await complete_job(db, job, {"revision": job.base_revision})
             return True
         if extracted:
             await db.execute(
@@ -112,13 +167,23 @@ async def process_one(engine, storage, policy=None) -> bool:
                  for ordinal, item in enumerate(extracted, 1)],
             )
         await db.execute(
-            text("""UPDATE job_runs SET status = 'succeeded', progress_pct = 100,
-                       finished_at = now(), lease_until = NULL, error_detail = NULL WHERE id = :job"""),
-            {"job": job.id},
+            text("""UPDATE evidence_artifacts SET processing_status = 'succeeded',
+                    tabular_profile = CAST(:profile AS jsonb) WHERE workspace_id = :wid AND id = :aid"""),
+            {"profile": json.dumps(profiles, default=str), "wid": job.workspace_id, "aid": job.artifact_id},
         )
-        await set_artifact_status(db, job, "succeeded")
-        await record_event(db, job.id, "completed", {"status": "succeeded", "reference_count": len(extracted)})
+        if version is not None and not version.approved:
+            await advance_evidence(db, job.workspace_id, job.version_id, job.created_by)
+        await complete_job(db, job, {"reference_count": len(extracted)})
     return True
+
+
+async def complete_job(db, job, details):
+    await db.execute(
+        text("""UPDATE job_runs SET status = 'succeeded', progress_pct = 100,
+                   finished_at = now(), lease_until = NULL, error_detail = NULL WHERE id = :job"""),
+        {"job": job.id},
+    )
+    await record_event(db, job.id, "completed", {"status": "succeeded", **details})
 
 
 async def run_worker():
@@ -128,9 +193,13 @@ async def run_worker():
         config.database_url.get_secret_value(), pool_pre_ping=True, hide_parameters=True,
     )
     try:
-        while True:
-            if not await process_one(engine, storage):
-                await asyncio.sleep(1)
+        graph_store = await create_graph_store(config, engine)
+        try:
+            while True:
+                if not await process_one(engine, storage, graph_store=graph_store, settings=config):
+                    await asyncio.sleep(1)
+        finally:
+            await graph_store.close()
     finally:
         await engine.dispose()
 

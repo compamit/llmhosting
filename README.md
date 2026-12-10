@@ -13,12 +13,12 @@ PowerShell 5.1 or PowerShell 7. The runner uses the project's existing virtual e
 ```
 
 Use `start` to launch PostgreSQL, the FastAPI API, the evidence worker, and the
-React UI on loopback. Open [the local app](http://127.0.0.1:5173). The first
+React UI on loopback. Open [localhost](http://localhost:5173) or
+[127.0.0.1](http://127.0.0.1:5173). The first
 start creates the server-side `.env` with random credentials for a new local
 database. If a local database volume already exists, restore its original
-`.env` before starting. The script applies the evidence migration if the
-database has only the initial schema. `stop` preserves the database volume
-and uploaded evidence.
+`.env` before starting. The script applies pending evidence and graph migrations.
+`stop` preserves database volumes and uploaded evidence.
 
 `test` runs pytest against a disposable PostgreSQL database, builds the frontend,
 and runs the Playwright browser workflow against that build. It can run while
@@ -53,13 +53,35 @@ docker compose up -d postgres
 & $projectPython -m uvicorn app.main:create_app --factory --app-dir backend
 ```
 
-PostgreSQL applies both SQL migrations on first initialization of a new Docker
-volume. For an existing Step 1 database, apply the additive evidence migration once.
+PostgreSQL applies all SQL migrations on first initialization of a new Docker
+volume. On an existing volume use `local.ps1 start` to apply pending migrations,
+or apply migrations 002, 003 and 004 in order if they are missing.
 
 ```powershell
 Get-Content -Raw backend/migrations/002_evidence_jobs.sql |
   docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+Get-Content -Raw backend/migrations/003_okf_and_graph.sql |
+  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+Get-Content -Raw backend/migrations/004_knowledge_pipeline.sql |
+  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 ```
+
+## Graph storage
+
+PostgreSQL is the default graph backend. For local Neo4j, set
+`GRAPH_BACKEND=neo4j` and a strong `NEO4J_PASSWORD` in the server-side `.env`.
+Use `NEO4J_USER=neo4j` and `NEO4J_URI=bolt://127.0.0.1:7687` with the
+host-run API. Use the hostname `neo4j` for clients on the Compose network.
+`local.ps1 start` starts the local Neo4j service when selected.
+
+The graph store holds a revisioned projection scoped by workspace and version.
+Retrieval ranks lexical matches and supplied embeddings, then expands up to two
+hops within the same snapshot. Neo4j performs scoring and traversal in Cypher.
+The PostgreSQL provider ranks the scoped snapshot in the application. A fork copies completed evidence, its current
+OKF archive when available, and the graph projection. In-flight source jobs stay
+with their original scenario. Step 3 can read the immutable OKF snapshot while
+graph indexing is pending. Step 5 displays model and placement suggestions for
+review before the user saves a deployment candidate.
 
 `GET /readyz` checks database access and the migrated session table.
 Register and sign in at `/api/v1/auth/register` and `/api/v1/auth/login`.
@@ -93,23 +115,35 @@ try { & $projectPython -m app.evidence.worker } finally { Pop-Location }
 
 An authenticated contributor uploads a multipart `file` to
 `POST /api/v1/workspaces/{id}/artifacts` and receives an artifact ID and job ID.
-Readers can fetch the workspace artifact list, the original attachment from
+Pass `?version_id={version_id}` to target a specific draft scenario. Readers can
+fetch the workspace artifact list, the original attachment from
 `/artifacts/{artifact_id}/content`, and source references from
 `/artifacts/{artifact_id}/references`, under the same workspace prefix.
 `GET /api/v1/jobs/{job_id}/events` replays progress after the browser's
 `Last-Event-ID`. Consumers should close the stream after the terminal event.
 
-The worker extracts text and table references from supported uploads. Images
-retain source locations and available metadata for review. Image interpretation,
-OCR, public enrichment, and source-backed claim synthesis require later stages.
-Use the local worker for trusted development inputs. Production ingestion
-requires the isolated parser environment from the architecture plan.
+The intake page also queues public website evidence for the selected scenario.
+Use a canonical HTTP or HTTPS URL without query parameters. The crawler honors
+robots.txt, checks DNS at each hop, connects to approved public addresses,
+and follows up to eight pages on the submitted host.
+
+The worker compiles cited concepts into an OKF v0.3 Markdown and YAML archive.
+Step 2 shows the profile and archive download. Use **Rebuild knowledge** to
+compile evidence in an existing draft. Default extraction is deterministic
+and runs without an LLM key. Set `KNOWLEDGE_LLM_MODEL` and
+`KNOWLEDGE_LLM_API_KEY` in the server-side `.env` to enable optional
+OpenAI extraction. This sends a bounded sample of evidence excerpts and
+tabular statistics to the configured model. Enable it only for data approved
+for that provider.
+
+Images retain their source locations and available metadata for review.
+OCR and image interpretation still require a separate parser or vision service.
 
 ## Dark Spatial Glassmorphism workspace
 
 With PostgreSQL, FastAPI, and the evidence worker running, serve the React UI.
 For local HTTP, configure `COOKIE_SECURE=false` and
-`ALLOWED_ORIGINS=["http://127.0.0.1:5173"]` in the server-side `.env`.
+`ALLOWED_ORIGINS=["http://127.0.0.1:5173","http://localhost:5173"]` in the server-side `.env`.
 
 ```powershell
 Push-Location frontend
@@ -167,8 +201,9 @@ exports cite the pricing and readiness evidence pinned to the approval event.
 ```
 
 Set `TEST_DATABASE_URL` to a disposable PostgreSQL 16 database initialized with
-both migrations to run the workspace, session, and evidence integration tests.
-The tests create isolated users and workspaces in that database.
+all migrations to run the workspace, session, evidence, and PostgreSQL graph tests.
+`./scripts/local.ps1 test -TestNeo4j` also starts a disposable Neo4j instance
+and runs the same graph tests against both providers.
 
 Use `npm.cmd run build` in `frontend` for type-checking and a production bundle.
 Run `npm.cmd run test:e2e` against an isolated API, worker, and test database with

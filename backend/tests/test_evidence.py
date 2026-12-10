@@ -9,10 +9,12 @@ from docx import Document
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from PIL import Image
+from reportlab.pdfgen.canvas import Canvas
+from reportlab.platypus import Table, TableStyle
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.evidence.extract import extract
+from app.evidence.extract import extract, profile_tables
 from app.evidence.worker import process_one
 from app.main import create_app
 from test_foundation import ORIGIN, settings
@@ -46,6 +48,36 @@ def test_office_and_image_citation_locations():
     assert item.claim["value"] == ["volume", 7]
 
 
+def test_reading_order_and_numeric_profiles():
+    pdf = io.BytesIO()
+    canvas = Canvas(pdf)
+    canvas.drawString(60, 740, "Support volumes")
+    table = Table([["Metric", "Count"], ["Tickets", "20"]], colWidths=[120, 80], rowHeights=[22, 22])
+    table.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 1, (0, 0, 0))]))
+    table.wrapOn(canvas, 200, 60)
+    table.drawOn(canvas, 60, 658)
+    canvas.drawString(60, 625, "Escalation procedures")
+    canvas.save()
+    refs = extract(".pdf", pdf.getvalue())
+    assert [ref.claim["value"] for ref in refs] == [
+        "Support volumes", ["Metric", "Count"], ["Tickets", "20"], "Escalation procedures",
+    ]
+    doc = Document()
+    doc.add_heading("Support volumes", level=1)
+    doc.add_table(rows=1, cols=1).cell(0, 0).text = "20 monthly tickets"
+    word = io.BytesIO()
+    doc.save(word)
+    heading, row = extract(".docx", word.getvalue())
+    assert heading.claim["kind"] == "heading"
+    assert row.locator["section_block"] == heading.locator["block"]
+    profile, = profile_tables(extract(".csv", b"month,tickets\nJune,7\nJuly,13\nAugust,missing\n"))
+    assert profile["headers"] == ["month", "tickets"]
+    assert profile["row_count"] == 3
+    assert profile["numeric_columns"] == [
+        {"column": 2, "numeric_count": 2, "sum": 20, "average": 10, "p95": 13, "max": 13},
+    ]
+
+
 def test_upload_worker_retry_sse_reconnect_and_isolation(tmp_path):
     url = os.getenv("TEST_DATABASE_URL")
     if not url:
@@ -69,6 +101,7 @@ def test_upload_worker_retry_sse_reconnect_and_isolation(tmp_path):
         created = response.json()["data"]["createWorkspace"]
         workspace, baseline = created["id"], created["latestVersionId"]
         path = f"/api/v1/workspaces/{workspace}/artifacts"
+        assert owner.post(path, json={"public_url": "https://example.test/evidence.pdf"}).status_code == 415
         file = {"file": ("tickets.csv", b"month,count\nJune,7\n", "text/csv")}
         assert other.post(path, files=file).status_code == 404
         upload = owner.post(path, files=file)

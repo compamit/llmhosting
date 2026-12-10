@@ -6,7 +6,8 @@ param(
     [string]$Python = (Join-Path $env:USERPROFILE 'Documents/ProjectVenvs/projectllmhosting_venv/Scripts/python.exe'),
     [ValidateRange(1, 65535)][int]$ApiPort = 8000,
     [ValidateRange(1, 65535)][int]$UiPort = 5173,
-    [switch]$InstallDependencies
+    [switch]$InstallDependencies,
+    [switch]$TestNeo4j
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,7 +19,13 @@ $StateFile = Join-Path $Runtime 'services.json'
 $EnvFile = Join-Path $Root '.env'
 $ComposeFile = Join-Path $Root 'docker-compose.yml'
 $DemoOrigin = "http://127.0.0.1:$UiPort"
+$LocalhostOrigin = "http://localhost:$UiPort"
 $RunProcesses = [System.Collections.Generic.List[object]]::new()
+
+function Get-LocalOrigins {
+    param([int]$Port)
+    return ('["http://127.0.0.1:{0}","http://localhost:{0}"]' -f $Port)
+}
 
 function Invoke-Native {
     param([string]$Executable, [string[]]$Arguments)
@@ -89,7 +96,7 @@ function Ensure-Tools {
     if ($LASTEXITCODE -ne 0) { throw 'Start Docker Desktop and verify that docker info works.' }
     Push-Location $Backend
     try {
-        $check = 'import uvicorn, app.main, reportlab'
+        $check = 'import uvicorn, app.main, reportlab, neo4j, yaml'
         if ($Action -eq 'test') { $check += ', pytest, pytest_asyncio' }
         $install = $InstallDependencies
         if (-not $install) {
@@ -181,6 +188,20 @@ function Initialize-Schema {
     } elseif ($status -ne 'current') {
         throw 'PostgreSQL is missing the initial schema. Inspect docker compose logs postgres.'
     }
+    $graphStatus = "SELECT to_regclass('public.kg_snapshots') IS NOT NULL AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'evidence_artifacts' AND column_name = 'tabular_profile');" | & docker.exe @Compose @psql
+    if ($LASTEXITCODE -ne 0) { throw 'Could not check the graph schema.' }
+    if ($graphStatus -ne 't') {
+        Get-Content -Raw -LiteralPath (Join-Path $Backend 'migrations/003_okf_and_graph.sql') |
+            & docker.exe @Compose @psql
+        if ($LASTEXITCODE -ne 0) { throw 'The OKF and graph migration failed.' }
+    }
+    $knowledgeStatus = "SELECT to_regclass('public.okf_snapshots') IS NOT NULL;" | & docker.exe @Compose @psql
+    if ($LASTEXITCODE -ne 0) { throw 'Could not check the knowledge pipeline schema.' }
+    if ($knowledgeStatus -ne 't') {
+        Get-Content -Raw -LiteralPath (Join-Path $Backend 'migrations/004_knowledge_pipeline.sql') |
+            & docker.exe @Compose @psql
+        if ($LASTEXITCODE -ne 0) { throw 'The knowledge pipeline migration failed.' }
+    }
 }
 
 function Start-Backend {
@@ -215,17 +236,25 @@ function Start-LiveStack {
             "POSTGRES_PASSWORD=$password",
             ('DATABASE_URL=postgresql+asyncpg://llm_architect:{0}@127.0.0.1:5432/llm_architect' -f $password),
             "JWT_SECRET=$(New-RandomHex 32)", 'COOKIE_SECURE=false',
-            ('ALLOWED_ORIGINS=["{0}"]' -f $DemoOrigin), 'STORAGE_BACKEND=local', 'STORAGE_ROOT=./data/evidence'
+            "ALLOWED_ORIGINS=$(Get-LocalOrigins $UiPort)", 'STORAGE_BACKEND=local', 'STORAGE_ROOT=./data/evidence'
         )
         Write-Host 'Created the local server .env with random credentials.'
     }
     $null = New-Item -Path $Runtime -ItemType Directory -Force
     $compose = Get-ComposeArgs $EnvFile
+    Push-Location $Backend
+    try {
+        $graphBackend = & $Python -B -c 'from app.core.config import Settings; print(Settings().graph_backend)'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not load graph configuration from .env.' }
+    } finally { Pop-Location }
     try {
         Invoke-Native 'docker.exe' ($compose + @('up', '-d', '--wait', '--wait-timeout', '90', 'postgres'))
+        if ($graphBackend -eq 'neo4j') {
+            Invoke-Native 'docker.exe' ($compose + @('up', '-d', '--wait', '--wait-timeout', '180', 'neo4j'))
+        }
         Initialize-Schema $compose
         With-ProcessEnvironment @{
-            COOKIE_SECURE = 'false'; ALLOWED_ORIGINS = ('["{0}"]' -f $DemoOrigin)
+            COOKIE_SECURE = 'false'; ALLOWED_ORIGINS = (Get-LocalOrigins $UiPort)
             ARCHITECT_UI_PORT = $UiPort; ARCHITECT_API_PROXY = "http://127.0.0.1:$ApiPort"
             PYTHONDONTWRITEBYTECODE = '1'
         } {
@@ -240,6 +269,7 @@ function Start-LiveStack {
         throw
     }
     Write-Host "App     $DemoOrigin"
+    Write-Host "        $LocalhostOrigin"
     Write-Host "API     http://127.0.0.1:$ApiPort/docs"
     Write-Host "Logs    $Runtime"
 }
@@ -251,7 +281,7 @@ function Stop-LiveStack {
         Remove-Item -LiteralPath $StateFile
     }
     if (Test-Path -LiteralPath $EnvFile) {
-        Invoke-Native 'docker.exe' ((Get-ComposeArgs $EnvFile) + @('stop', 'postgres'))
+        Invoke-Native 'docker.exe' ((Get-ComposeArgs $EnvFile) + @('--profile', 'graph', 'stop', 'postgres', 'neo4j'))
     }
     Write-Host 'Local services stopped. Database and uploaded evidence are retained.'
 }
@@ -272,19 +302,31 @@ function Test-LocalStack {
     $compose = Get-ComposeArgs $tempEnv $project
     $testSettings = @{
         DATABASE_URL = $address; TEST_DATABASE_URL = $address; JWT_SECRET = (New-RandomHex 32)
-        ALLOWED_ORIGINS = ('["http://127.0.0.1:{0}"]' -f $testUi); COOKIE_SECURE = 'false'
-        STORAGE_BACKEND = 'local'; STORAGE_ROOT = (Join-Path $logs 'evidence')
+        ALLOWED_ORIGINS = (Get-LocalOrigins $testUi); COOKIE_SECURE = 'false'
+        STORAGE_BACKEND = 'local'; STORAGE_ROOT = (Join-Path $logs 'evidence'); GRAPH_BACKEND = 'postgres'
         POSTGRES_PORT = $dbPort; POSTGRES_DB = 'llm_architect'; POSTGRES_USER = 'llm_architect'
         POSTGRES_PASSWORD = $password
         ARCHITECT_API_PROXY = "http://127.0.0.1:$testApi"; ARCHITECT_UI_PORT = $testUi
         ARCHITECT_TEST_PREVIEW = '1'; PLAYWRIGHT_OUTPUT_DIR = (Join-Path $logs 'browser')
         PYTHONDONTWRITEBYTECODE = '1'
     }
+    if ($TestNeo4j) {
+        $neoBolt = Get-FreePort
+        $neoHttp = Get-FreePort
+        $testSettings.NEO4J_BOLT_PORT = $neoBolt
+        $testSettings.NEO4J_HTTP_PORT = $neoHttp
+        $testSettings.NEO4J_PASSWORD = New-RandomHex 24
+        $testSettings.TEST_NEO4J_URI = "bolt://127.0.0.1:$neoBolt"
+        $compose += @('--profile', 'graph')
+    }
     $edge = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft/Edge/Application/msedge.exe'
     if (-not $env:PLAYWRIGHT_CHANNEL -and (Test-Path -LiteralPath $edge)) { $testSettings.PLAYWRIGHT_CHANNEL = 'msedge' }
     try {
         With-ProcessEnvironment $testSettings {
             Invoke-Native 'docker.exe' ($compose + @('up', '-d', '--wait', '--wait-timeout', '90', 'postgres'))
+            if ($TestNeo4j) {
+                Invoke-Native 'docker.exe' ($compose + @('up', '-d', '--wait', '--wait-timeout', '180', 'neo4j'))
+            }
             Initialize-Schema $compose
             Invoke-Native $Python @('-B', '-m', 'pytest', 'backend/tests', '-q')
             Push-Location $Frontend

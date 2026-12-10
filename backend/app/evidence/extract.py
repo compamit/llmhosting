@@ -3,6 +3,7 @@ import io
 import json
 import zipfile
 from dataclasses import dataclass
+from math import ceil, fsum, isfinite
 from typing import Iterator
 
 import pdfplumber
@@ -46,31 +47,97 @@ def pdf_references(data: bytes) -> Iterator[Reference]:
     with pdfplumber.open(io.BytesIO(data)) as document:
         for page in document.pages:
             location = {"page": page.page_number}
-            content = page.extract_text(layout=True).strip()
-            if content:
-                for index, start in enumerate(range(0, len(content), 8_000), 1):
-                    yield excerpt({**location, "text_segment": index}, "text", content[start:start + 8_000])
-            for index, table in enumerate(page.find_tables(), 1):
+            tables = sorted(page.find_tables(), key=lambda table: (table.bbox[1], table.bbox[0]))
+            positioned = []
+            def outside_tables(obj):
+                if obj["object_type"] != "char":
+                    return True
+                x, y = (obj["x0"] + obj["x1"]) / 2, (obj["top"] + obj["bottom"]) / 2
+                return not any(left <= x <= right and top <= y <= bottom for left, top, right, bottom in boxes)
+
+            boxes = [table.bbox for table in tables]
+            lines = page.filter(outside_tables).extract_text_lines(layout=False, return_chars=False)
+            for index, line in enumerate(lines, 1):
+                bbox = [line["x0"], line["top"], line["x1"], line["bottom"]]
+                positioned.append((bbox[1], bbox[0], excerpt(
+                    {**location, "text_segment": index, "bbox": bbox}, "text", line["text"],
+                )))
+            for index, table in enumerate(tables, 1):
                 for row, cells in enumerate(table.extract(), 1):
-                    yield excerpt({**location, "table": index, "row": row, "bbox": table.bbox}, "table_row", cells)
+                    positioned.append((table.bbox[1], table.bbox[0], excerpt(
+                        {**location, "table": index, "row": row, "bbox": table.bbox}, "table_row", cells,
+                    )))
             for index, figure in enumerate(page.images, 1):
-                yield visual({**location, "image": index}, bbox=[
+                positioned.append((figure["top"], figure["x0"], visual({**location, "image": index}, bbox=[
                     figure["x0"], figure["top"], figure["x1"], figure["bottom"],
-                ])
+                ])))
+            for _, _, reference in sorted(positioned, key=lambda entry: entry[:2]):
+                yield reference
 
 
 def word_references(data: bytes) -> Iterator[Reference]:
     validate_archive(data)
     document = Document(io.BytesIO(data))
+    section = None
     for number, block in enumerate(document.iter_inner_content(), 1):
+        locator = {"block": number}
         if isinstance(block, Paragraph):
             if block.text.strip():
-                yield excerpt({"block": number}, "text", block.text)
+                style = block.style.name if block.style else ""
+                if style.startswith("Heading ") or style == "Title":
+                    section = number
+                    yield excerpt(locator, "heading", block.text)
+                else:
+                    yield excerpt({**locator, **({"section_block": section} if section else {})}, "text", block.text)
         elif isinstance(block, Table):
+            if section is not None:
+                locator["section_block"] = section
             for row, cells in enumerate(block.rows, 1):
-                yield excerpt({"block": number, "row": row}, "table_row", [cell.text for cell in cells.cells])
+                yield excerpt({**locator, "row": row}, "table_row", [cell.text for cell in cells.cells])
         for image_index, _ in enumerate(block._element.xpath(".//a:blip"), 1):
-            yield visual({"block": number, "image": image_index})
+            yield visual({**locator, "image": image_index})
+
+
+def profile_tables(references: list[Reference]) -> list[dict]:
+    """Profile XLSX sheets or a CSV file over the same rows cited by extraction."""
+    groups: dict[str | None, list[Reference]] = {}
+    for reference in references:
+        if reference.claim["kind"] != "table_row" or set(reference.locator) - {"sheet", "row"}:
+            continue
+        if any(cell is not None and cell != "" for cell in reference.claim["value"]):
+            groups.setdefault(reference.locator.get("sheet"), []).append(reference)
+    profiles = []
+    for sheet, entries in groups.items():
+        header, *records = entries
+        headers = header.claim["value"]
+        rows = [(entry.locator["row"], entry.claim["value"]) for entry in records]
+        samples = [{"row": index, "values": row} for index, row in rows[:5]]
+        columns: dict[int, list[float]] = {}
+        for _, row in rows:
+            for index, cell in enumerate(row):
+                if isinstance(cell, bool) or not isinstance(cell, (int, float, str)):
+                    continue
+                try:
+                    value = float(cell)
+                except (ValueError, OverflowError):
+                    continue
+                if isfinite(value):
+                    columns.setdefault(index, []).append(value)
+        stats = []
+        for index, values in sorted(columns.items()):
+            values.sort()
+            try:
+                total = fsum(values)
+            except OverflowError:
+                total = None
+            stats.append({
+                "column": index + 1, "numeric_count": len(values), "sum": total,
+                "average": total / len(values) if total is not None else None,
+                "p95": values[ceil(len(values) * 0.95) - 1], "max": values[-1],
+            })
+        profiles.append({"sheet": sheet, "header_row": header.locator["row"], "headers": headers,
+                         "row_count": len(rows), "sample_rows": samples, "numeric_columns": stats})
+    return profiles
 
 
 def spreadsheet_references(data: bytes) -> Iterator[Reference]:

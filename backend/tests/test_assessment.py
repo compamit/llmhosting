@@ -169,11 +169,32 @@ def test_saved_assessment_preliminary_export_and_immutable_approval():
                                 bad_failure=bad_failure).model_dump(mode="json"))
             assert bench.status_code == 201, bench.text
             blocked = client.post(f"{version}/approval", json={**approval_payload, "benchmark_id": bench.json()["id"]})
-            assert blocked.status_code == 409, blocked.text
+            assert blocked.status_code == 422, blocked.text
             assert not blocked.json()["detail"]["gates"][expected_failed]
         valid = client.post(f"{root}/benchmarks", json=measured(config, result).model_dump(mode="json"))
         assert valid.status_code == 201, valid.text
         final_payload = {**approval_payload, "benchmark_id": valid.json()["id"]}
+        missing_owner = client.post(f"{version}/approval", json={**final_payload, "operational_owner_user_id": str(uuid4())})
+        assert missing_owner.status_code == 422
+        assert not missing_owner.json()["detail"]["gates"]["operational_owner"]
+        expired = client.post(f"{root}/price-snapshots", json=price_for(config, now + timedelta(days=1)).model_dump(mode="json"))
+        assert expired.status_code == 201
+
+        async def expire_price():
+            engine = create_async_engine(url)
+            try:
+                async with engine.begin() as db:
+                    await db.execute(text("""
+                        UPDATE price_snapshots SET fetched_at = now() - interval '2 minutes',
+                            expires_at = now() - interval '1 minute' WHERE id = :id
+                    """), {"id": expired.json()["id"]})
+            finally:
+                await engine.dispose()
+
+        asyncio.run(expire_price())
+        blocked_price = client.post(f"{version}/approval", json={**final_payload, "price_snapshot_id": expired.json()["id"]})
+        assert blocked_price.status_code == 422
+        assert not blocked_price.json()["detail"]["gates"]["current_price"]
         approval = client.post(f"{version}/approval", json=final_payload)
         assert approval.status_code == 201, approval.text
         assert client.post(f"{version}/approval", json=final_payload).status_code == 409

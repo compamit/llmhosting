@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Alert, Button, Chip, CircularProgress, IconButton, TextField } from '@mui/material';
-import { Box, ChevronRight, GitFork, LayoutGrid, LogOut, Menu, Workflow } from 'lucide-react';
+import { Box, LayoutGrid, LogOut } from 'lucide-react';
 import { ApiError, describeError, gql, jsonPost, request, versionFields, workspaceFields } from './api';
 import type { Version, Workspace } from './api';
 import { EvidenceWorkspace } from './EvidenceWorkspace';
 import { AssessmentWorkspace } from './AssessmentWorkspace';
+import { AppShell } from './components/layout/AppShell';
+import GovernanceView from './components/GovernanceView';
+
+const DagCanvasView = lazy(() => import('./components/DagCanvasView'));
 
 function go(path: string) {
   window.history.pushState({}, '', path);
@@ -85,14 +89,11 @@ function Hub({ workspaces, created }: { workspaces: Workspace[]; created: (works
   </main>;
 }
 
-const steps = ['Solution Intake & Evidence', 'Evidence & Citations', 'Workload & Demand',
-  'Constraints & SLOs', 'Model Stack & Routing', 'Pipeline & Infra Sizing',
-  'Load & Failure Simulation', 'Lifecycle TCO & Approval'];
-
-function Project({ workspace, routeStep }: { workspace: Workspace; routeStep: string }) {
+function Project({ workspace, routeStep, signOut, onRename }: {
+  workspace: Workspace; routeStep: string; signOut: () => void; onRename: (name: string) => void;
+}) {
   const [versions, setVersions] = useState<Version[]>([]);
   const [selectedVersion, selectVersion] = useState('');
-  const [collapsed, setCollapsed] = useState(false);
   const [error, setError] = useState('');
   const [forking, setForking] = useState(false);
   const readOnly = workspace.role === 'reader';
@@ -126,50 +127,22 @@ function Project({ workspace, routeStep }: { workspace: Workspace; routeStep: st
     } catch (e) { setError(describeError(e)); } finally { setForking(false); }
   }
 
-  return <div className={`project ${collapsed ? 'collapsed' : ''}`}>
-    <div className="project-bar">
-      <IconButton aria-label={collapsed ? 'Expand assessment navigation' : 'Collapse assessment navigation'}
-        onClick={() => setCollapsed(!collapsed)}><Menu size={19} /></IconButton>
-      <Button onClick={() => go('/workspaces')}>Workspaces</Button><ChevronRight size={16} />
-      <strong className="project-name">{workspace.name}</strong>
-      <div className="project-tools">
-        <label className="sr-only" htmlFor="version">Scenario version</label>
-        <select id="version" value={selectedVersion} onChange={(e) => selectVersion(e.target.value)}>
-          {versions.map((item) => <option value={item.id} key={item.id}>{item.versionLabel}</option>)}
-        </select>
-        {!readOnly && <Button variant="outlined" size="small" startIcon={<GitFork size={15} />}
-          disabled={!version || forking} onClick={fork}>Fork scenario</Button>}
-        <Chip label={workspace.role} size="small" />
-      </div>
-    </div>
-    <aside className="side-nav">
-      <nav aria-label="Assessment workflow">
-        <p>Assessment workflow</p>
-        <button className={routeStep === 'workflow' ? 'active' : ''} onClick={() => go(url('workflow'))}
-          title="2D Workflow" aria-label="2D Workflow"><Workflow size={17} /><span>2D Workflow</span></button>
-        {steps.map((label, i) => <button key={label} className={routeStep === `step${i + 1}` ? 'active' : ''}
-          title={label} aria-label={`${i + 1}. ${label}`}
-          aria-current={routeStep === `step${i + 1}` ? 'step' : undefined}
-          onClick={() => go(url(`step${i + 1}`))}>
-          <span className="step-index">{i + 1}</span><span>{label}</span>
-        </button>)}
-      </nav>
-    </aside>
-    <main className="project-main" id="main">
-      {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
-      {version && routeStep === 'workflow' ? <section>
-        <div className="page-heading"><div><h1>Assessment workflow</h1><p>Open a stage to work on the selected scenario.</p></div></div>
-        <ol className="workflow-list">{steps.map((label, i) => <li key={label}>
-          <Button className="glass-panel" onClick={() => go(url(`step${i + 1}`))}>
-            {i + 1}. {label}
-          </Button></li>)}</ol>
-      </section> : version && stepNumber >= 3 ? <AssessmentWorkspace workspace={workspace}
-        version={version} versions={versions} step={stepNumber} key={version.id} /> :
-        version ? <EvidenceWorkspace workspace={workspace} version={version} update={update}
-        routeStep={routeStep} goToReview={() => go(url('step2'))} readOnly={readOnly}
-        key={`${workspace.id}:${version.id}`} /> : !error && <CircularProgress aria-label="Loading assessment" />}
-    </main>
-  </div>;
+  const open = (target: string) => go(target === 'hub' ? '/workspaces' : url(target));
+  return <AppShell workspace={workspace} versions={versions} version={version} route={routeStep}
+    go={open} select={selectVersion} fork={fork} forking={forking} signOut={signOut} onRename={onRename}>
+    {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
+    {version && routeStep === 'workflow' ? <Suspense fallback={<CircularProgress aria-label="Loading workflow" />}>
+      <DagCanvasView open={open} />
+    </Suspense> : routeStep === 'team' || routeStep === 'benchmarks' ? <GovernanceView workspace={workspace} route={routeStep} /> :
+      version && (stepNumber >= 3 || routeStep === 'topology' || routeStep === 'diff') ?
+        <AssessmentWorkspace workspace={workspace} version={version} versions={versions}
+          step={routeStep === 'topology' ? 6 : routeStep === 'diff' ? 8 : stepNumber}
+          view={routeStep === 'topology' || routeStep === 'diff' ? routeStep : undefined}
+          key={version.id} /> :
+      version ? <EvidenceWorkspace workspace={workspace} version={version} update={update}
+        routeStep={routeStep} goToReview={() => open('step2')} readOnly={readOnly}
+        key={version.id} /> : !error && <CircularProgress aria-label="Loading assessment" />}
+  </AppShell>;
 }
 
 export default function App() {
@@ -197,21 +170,23 @@ export default function App() {
   if (!workspaces) return <main className="auth-screen">{error ?
     <Alert severity="error" action={<Button onClick={load}>Retry</Button>}>{error}</Alert> :
     <CircularProgress aria-label="Loading workspace access" />}</main>;
-  const match = path.match(/^\/workspace\/([^/]+)\/(step[1-8]|workflow)$/);
+  const match = path.match(/^\/workspace\/([^/]+)\/(step[1-8]|workflow|topology|diff|team|benchmarks)$/);
   const workspace = workspaces.find((item) => item.id === match?.[1]);
-  return <div className="app-shell">
+  const signOut = async () => {
+    try { await request('/api/v1/auth/logout', { method: 'POST' }); setAnonymous(true); setWorkspaces(undefined); }
+    catch (e) { setError(describeError(e)); }
+  };
+  return <div className="app-shell" data-theme="theme-spatial-glass">
     <a className="skip-link" href="#main">Skip to content</a>
-    <header className="global-header">
+    {!workspace && <header className="global-header">
       <div className="brand-mark"><Box size={17} /></div><span>Enterprise LLM Architect</span>
-      <Button startIcon={<LogOut size={16} />} onClick={async () => {
-        try { await request('/api/v1/auth/logout', { method: 'POST' }); setAnonymous(true); setWorkspaces(undefined); }
-        catch (e) { setError(describeError(e)); }
-      }}>Sign out</Button>
-    </header>
+      <Button startIcon={<LogOut size={16} />} onClick={signOut}>Sign out</Button>
+    </header>}
     {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
     {match && !workspace ? <main className="hub" id="main"><Alert severity="error">Workspace unavailable.</Alert>
       <Button onClick={() => go('/workspaces')}>Return to workspaces</Button></main> :
-      workspace ? <Project key={workspace.id} workspace={workspace} routeStep={match![2]} /> :
+      workspace ? <Project key={workspace.id} workspace={workspace} routeStep={match![2]} signOut={signOut}
+        onRename={(name) => setWorkspaces((items) => items?.map((item) => item.id === workspace.id ? { ...item, name } : item))} /> :
       <Hub workspaces={workspaces} created={(item) => {
         setWorkspaces([item, ...workspaces]); go(`/workspace/${item.id}/step1`);
       }} />}

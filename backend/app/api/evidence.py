@@ -7,6 +7,7 @@ from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Request
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -15,7 +16,9 @@ from starlette.responses import Response, StreamingResponse
 from app.api.auth import ACCESS_COOKIE
 from app.core.security import Forbidden, Role, Unauthenticated, WorkspaceNotFound, active_user, read_token
 from app.evidence import EXTENSIONS
-from app.evidence.jobs import TERMINAL_STATES, queue_extraction
+from app.evidence.jobs import TERMINAL_STATES, link_evidence, queue_job, queue_public_evidence
+from app.evidence.knowledge import advance_evidence
+from app.evidence.ssrf_guard import public_url
 
 
 router = APIRouter(prefix="/api/v1", tags=["evidence"])
@@ -44,7 +47,7 @@ async def upload_stream(request: Request):
 
 
 @router.post("/workspaces/{workspace_id}/artifacts", status_code=202)
-async def upload(workspace_id: UUID, request: Request):
+async def upload(workspace_id: UUID, request: Request, version_id: UUID | None = None):
     state = request.app.state
     async with state.db.connect() as db:
         await authorize(request, db, workspace_id, Role.contributor)
@@ -78,6 +81,8 @@ async def upload(workspace_id: UUID, request: Request):
     try:
         async with state.db.begin() as db:
             user_id = await authorize(request, db, workspace_id, Role.contributor)
+            await db.execute(text("SELECT id FROM workspaces WHERE id = :id FOR UPDATE"), {"id": workspace_id})
+            await authorize(request, db, workspace_id, Role.contributor)
             await db.execute(
                 text("""INSERT INTO evidence_artifacts
                             (id, workspace_id, source_kind, file_name, mime_type,
@@ -87,15 +92,102 @@ async def upload(workspace_id: UUID, request: Request):
                  "uri": f"{workspace_id}/{artifact_id}", "sha": hashlib.sha256(data).hexdigest(),
                  "user_id": user_id},
             )
-            job_id = await queue_extraction(db, workspace_id, artifact_id, user_id)
+            version_id = await draft_evidence_target(db, workspace_id, version_id)
+            await link_evidence(db, workspace_id, version_id, artifact_id)
+            job_id = await queue_job(db, workspace_id, version_id, user_id, "artifact_extraction", artifact_id=artifact_id)
     except Exception:
         await state.storage.remove(workspace_id, artifact_id)
         raise
     return {"artifact_id": artifact_id, "job_id": job_id, "status": "queued"}
 
 
+async def draft_evidence_target(db, workspace_id, version_id):
+    row = (await db.execute(text("""
+        SELECT v.id, EXISTS (SELECT 1 FROM approval_events a WHERE a.version_id = v.id) AS approved
+        FROM assessment_versions v WHERE v.workspace_id = :ws AND
+          (CAST(:ver AS uuid) IS NULL OR v.id = :ver)
+        ORDER BY v.created_at DESC, v.id DESC LIMIT 1
+    """), {"ws": workspace_id, "ver": version_id})).one_or_none()
+    if row is None:
+        raise HTTPException(404, "Assessment version not found")
+    if row.approved:
+        raise HTTPException(409, "Fork the approved scenario before adding evidence")
+    return row.id
+
+
+class WebsiteEvidence(BaseModel):
+    url: str = Field(max_length=2048)
+
+
+@router.post("/workspaces/{workspace_id}/versions/{version_id}/public-evidence", status_code=202)
+async def add_public_evidence(workspace_id: UUID, version_id: UUID, payload: WebsiteEvidence, request: Request):
+    async with request.app.state.db.begin() as db:
+        user = await authorize(request, db, workspace_id, Role.contributor)
+        await db.execute(text("SELECT id FROM workspaces WHERE id = :id FOR UPDATE"), {"id": workspace_id})
+        await authorize(request, db, workspace_id, Role.contributor)
+        await draft_evidence_target(db, workspace_id, version_id)
+        try:
+            url = public_url(payload.url.strip()).geturl()
+        except ValueError as exc:
+            raise HTTPException(422, "Enter a valid public HTTP or HTTPS website") from exc
+        artifact, job = await queue_public_evidence(db, workspace_id, version_id, user, url)
+    return {"artifact_id": artifact, "job_id": job, "status": "queued"}
+
+
+@router.post("/workspaces/{workspace_id}/versions/{version_id}/knowledge-refresh", status_code=202)
+async def refresh_knowledge(workspace_id: UUID, version_id: UUID, request: Request):
+    async with request.app.state.db.begin() as db:
+        user = await authorize(request, db, workspace_id, Role.contributor)
+        await db.execute(text("SELECT id FROM workspaces WHERE id = :id FOR UPDATE"), {"id": workspace_id})
+        await authorize(request, db, workspace_id, Role.contributor)
+        await draft_evidence_target(db, workspace_id, version_id)
+        await advance_evidence(db, workspace_id, version_id, user)
+    return {"status": "queued"}
+
+
+@router.get("/workspaces/{workspace_id}/versions/{version_id}/okf-bundle")
+async def download_okf_bundle(workspace_id: UUID, version_id: UUID, request: Request):
+    async with request.app.state.db.connect() as db:
+        await authorize(request, db, workspace_id, Role.reader)
+        storage_id = await db.scalar(text("""
+            SELECT s.storage_id FROM assessment_versions v JOIN okf_snapshots s
+              ON s.workspace_id = v.workspace_id AND s.version_id = v.id AND s.revision = v.evidence_revision
+            WHERE v.workspace_id = :ws AND v.id = :ver
+        """), {"ws": workspace_id, "ver": version_id})
+    if storage_id is None:
+        raise HTTPException(404, "No current OKF bundle for this scenario")
+    data = await request.app.state.storage.read(workspace_id, storage_id)
+    return Response(data, media_type="application/zip", headers={
+        "Content-Disposition": 'attachment; filename="enterprise-knowledge-okf.zip"',
+    })
+
+
+@router.get("/workspaces/{workspace_id}/versions/{version_id}/knowledge")
+async def knowledge_status(workspace_id: UUID, version_id: UUID, request: Request):
+    async with request.app.state.db.connect() as db:
+        await authorize(request, db, workspace_id, Role.reader)
+        row = (await db.execute(text("""
+            SELECT v.evidence_revision, v.graph_sync_revision,
+                   v.dag_state->'step2'->'knowledge' AS knowledge,
+                   v.dag_state->'enterprise_profile' AS profile,
+                   latest.id AS job_id, latest.status, latest.job_type
+            FROM assessment_versions v LEFT JOIN LATERAL (
+              SELECT id, status, job_type FROM job_runs WHERE workspace_id = v.workspace_id
+                AND version_id = v.id AND base_revision = v.evidence_revision
+                AND job_type IN ('okf_synthesis', 'graph_projection')
+              ORDER BY created_at DESC, id DESC LIMIT 1
+            ) latest ON TRUE WHERE v.workspace_id = :ws AND v.id = :ver
+        """), {"ws": workspace_id, "ver": version_id})).mappings().one_or_none()
+        if row is None:
+            raise HTTPException(404, "Assessment version not found")
+        result = dict(row)
+        if (result["knowledge"] or {}).get("revision") != result["evidence_revision"]:
+            result.update(knowledge=None, profile=None)
+        return result
+
+
 @router.get("/workspaces/{workspace_id}/artifacts")
-async def list_artifacts(workspace_id: UUID, request: Request, offset: int = 0):
+async def list_artifacts(workspace_id: UUID, request: Request, offset: int = 0, version_id: UUID | None = None):
     if offset < 0:
         raise HTTPException(422, "Offset must be nonnegative")
     async with request.app.state.db.connect() as db:
@@ -108,9 +200,11 @@ async def list_artifacts(workspace_id: UUID, request: Request, offset: int = 0):
                         SELECT j.id FROM job_runs j WHERE j.workspace_id = a.workspace_id
                           AND j.artifact_id = a.id ORDER BY j.created_at DESC, j.id DESC LIMIT 1
                     ) latest ON true
-                    WHERE a.workspace_id = :workspace
+                    WHERE a.workspace_id = :workspace AND (CAST(:version AS uuid) IS NULL OR EXISTS (
+                      SELECT 1 FROM version_evidence ve WHERE ve.workspace_id = a.workspace_id
+                        AND ve.artifact_id = a.id AND ve.version_id = :version))
                     ORDER BY a.created_at DESC, a.id LIMIT 100 OFFSET :offset"""),
-            {"workspace": workspace_id, "offset": offset},
+            {"workspace": workspace_id, "offset": offset, "version": version_id},
         )
         return [dict(row) for row in rows.mappings()]
 
@@ -136,16 +230,28 @@ async def download(workspace_id: UUID, artifact_id: UUID, request: Request):
     state = request.app.state
     async with state.db.connect() as db:
         await authorize(request, db, workspace_id, Role.reader)
-        filename = await db.scalar(
-            text("SELECT file_name FROM evidence_artifacts WHERE workspace_id = :workspace AND id = :artifact"),
+        artifact = (await db.execute(
+            text("""SELECT file_name, source_kind, processing_status FROM evidence_artifacts
+                    WHERE workspace_id = :workspace AND id = :artifact"""),
             {"workspace": workspace_id, "artifact": artifact_id},
-        )
-        if filename is None:
+        )).one_or_none()
+        if artifact is None:
             raise HTTPException(404, "Artifact not found")
-    try:
-        content = await state.storage.read(workspace_id, artifact_id)
-    except FileNotFoundError:
-        raise HTTPException(404, "Artifact content not found") from None
+        filename = artifact.file_name
+        if artifact.source_kind == "public_url":
+            if artifact.processing_status != "succeeded":
+                raise HTTPException(404, "Artifact content not found")
+            lines = await db.scalars(text("""
+                SELECT extracted_quote FROM evidence_references WHERE workspace_id = :ws AND artifact_id = :artifact
+                ORDER BY source_order, id
+            """), {"ws": workspace_id, "artifact": artifact_id})
+            content = "\n".join(line for line in lines if line).encode("utf-8")
+            filename = "website-evidence.txt"
+        else:
+            try:
+                content = await state.storage.read(workspace_id, artifact_id)
+            except FileNotFoundError:
+                raise HTTPException(404, "Artifact content not found") from None
     return Response(content, media_type="application/octet-stream", headers={
         "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}",
         "X-Content-Type-Options": "nosniff",

@@ -11,11 +11,34 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ./backend/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
       - ./backend/migrations/002_evidence_jobs.sql:/docker-entrypoint-initdb.d/002_evidence_jobs.sql:ro
+      - ./backend/migrations/003_okf_and_graph.sql:/docker-entrypoint-initdb.d/003_okf_and_graph.sql:ro
+      - ./backend/migrations/004_knowledge_pipeline.sql:/docker-entrypoint-initdb.d/004_knowledge_pipeline.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 12
 
+  neo4j:
+    image: neo4j:5.26-community
+    profiles: [graph]
+    environment:
+      NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD:-}"
+      NEO4J_PLUGINS: '["apoc"]'
+    ports:
+      - "127.0.0.1:${NEO4J_HTTP_PORT:-7474}:7474"
+      - "127.0.0.1:${NEO4J_BOLT_PORT:-7687}:7687"
+    volumes:
+      - neo4j_data:/data
+      - neo4j_plugins:/plugins
+    healthcheck:
+      test: ["CMD-SHELL", "test -n \"$${NEO4J_AUTH#*/}\" && cypher-shell -a bolt://localhost:7687 -u neo4j -p \"$${NEO4J_AUTH#*/}\" 'RETURN 1' >/dev/null"]
+      interval: 10s
+      timeout: 8s
+      retries: 15
+      start_period: 45s
+
 volumes:
   postgres_data:
+  neo4j_data:
+  neo4j_plugins:

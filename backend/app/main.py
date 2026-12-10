@@ -15,6 +15,7 @@ from app.api.workspaces import router as graphql_router
 from app.core.config import Settings
 from app.core.security import Unauthenticated, WorkspacePolicy
 from app.core.storage import create_storage
+from app.evidence.graph_store import create_graph_store
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -27,7 +28,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             config.database_url.get_secret_value(), pool_pre_ping=True, hide_parameters=True,
         )
         try:
-            yield
+            app.state.graph_store = await create_graph_store(config, app.state.db)
+            try:
+                yield
+            finally:
+                await app.state.graph_store.close()
         finally:
             await app.state.db.dispose()
 

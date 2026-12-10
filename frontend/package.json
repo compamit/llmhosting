@@ -15,9 +15,16 @@
     "@fontsource/inter": "^5.2.0",
     "@fontsource/jetbrains-mono": "^5.2.0",
     "@mui/material": "^6.5.0",
+    "@mui/x-data-grid": "^8.29.6",
+    "@react-three/drei": "^10.7.9",
+    "@react-three/fiber": "^9.8.2",
+    "@types/three": "^0.180.0",
+    "@xyflow/react": "^12.12.1",
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "recharts": "^3.11.3",
+    "three": "^0.180.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.51.0",

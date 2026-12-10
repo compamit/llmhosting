@@ -101,6 +101,12 @@ def test_workspace_isolation_role_revocation_and_auth_rotation():
             assert admin.post("/graphql", json=membership).json()["data"]["manageWorkspaceMember"]
             assert reader.post("/graphql", json=access_query).json()["data"]["workspace"]["role"] == "reader"
             assert reader.post("/graphql", json=membership).json()["errors"][0]["extensions"]["code"] == "FORBIDDEN"
+            rename = {
+                "query": "mutation($w: UUID!,$n: String!) { renameWorkspace(workspaceId:$w,name:$n) }",
+                "variables": {"w": workspace["id"], "n": "  Internal document search  "},
+            }
+            assert reader.post("/graphql", json=rename).json()["errors"][0]["extensions"]["code"] == "FORBIDDEN"
+            assert admin.post("/graphql", json=rename).json()["data"]["renameWorkspace"] == "Internal document search"
             membership["variables"]["r"] = None
             assert admin.post("/graphql", json=membership).json()["data"]["manageWorkspaceMember"]
             assert reader.post("/graphql", json=access_query).json()["errors"][0]["extensions"]["code"] == "NOT_FOUND"

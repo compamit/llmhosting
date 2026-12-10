@@ -184,7 +184,7 @@ def proposal_version(brief: str, sources: list[dict], reviews: dict, source_cap:
     }
 
 
-async def collect_proposal(db, workspace_id, state):
+async def collect_proposal(db, workspace_id, state, version_id):
     reviews = state.get("step2", {}).get("reviews", {})
     # Narrow the scan to supported metric labels. Reviewed references are always considered.
     patterns = [alias.split()[0].lower() for alias in METRICS]
@@ -193,12 +193,13 @@ async def collect_proposal(db, workspace_id, state):
         text("""SELECT r.id, r.artifact_id, a.file_name, r.locator, r.extracted_claim
                 FROM evidence_references r JOIN evidence_artifacts a
                    ON a.id = r.artifact_id AND a.workspace_id = r.workspace_id
-                WHERE r.workspace_id = :wid AND
+                JOIN version_evidence ve ON ve.workspace_id = r.workspace_id AND ve.artifact_id = r.artifact_id
+                WHERE r.workspace_id = :wid AND ve.version_id = :ver AND
                   (translate(r.extracted_quote, '_-', '  ') ~* :pattern
                    OR r.id::text = ANY(CAST(:reviewed AS text[])))
                 ORDER BY (r.id::text = ANY(CAST(:reviewed AS text[]))) DESC,
                          r.created_at DESC, r.source_order NULLS LAST, r.id LIMIT :limit"""),
-        {"wid": workspace_id, "pattern": pattern, "reviewed": list(reviews), "limit": MAX_REFERENCES + 1},
+        {"wid": workspace_id, "ver": version_id, "pattern": pattern, "reviewed": list(reviews), "limit": MAX_REFERENCES + 1},
     )).mappings().all()
     brief = state.get("step1", {}).get("desired_solution", {}).get("value", "")
     return proposal_version(str(brief), [dict(row) for row in rows[:MAX_REFERENCES]], reviews,

@@ -1,5 +1,17 @@
 import { expect, test } from '@playwright/test';
 
+test('both local browser origins load sign-in and the favicon', async ({ page, baseURL }) => {
+  for (const host of ['localhost', '127.0.0.1']) {
+    const url = new URL(baseURL!);
+    url.hostname = host;
+    await page.goto(url.toString());
+    await expect(page.getByRole('button', { name: 'Create an account' })).toBeVisible();
+    const icon = await page.request.get(new URL('/favicon.ico', url).toString());
+    expect(icon.ok()).toBe(true);
+    expect(icon.headers()['content-type']).toMatch(/image\/.*icon/);
+  }
+});
+
 test('keyboard intake, evidence review, and independent scenario fork', async ({ page }) => {
   const user = `review-${crypto.randomUUID().slice(0, 8)}`;
   await page.goto('/');
@@ -13,12 +25,29 @@ test('keyboard intake, evidence review, and independent scenario fork', async ({
   );
   await page.getByRole('button', { name: 'Create workspace' }).press('Enter');
   await expect(page.getByRole('heading', { name: '1. Solution Intake & Evidence' })).toBeVisible();
+  await page.getByRole('button', { name: 'Rename workspace' }).press('Enter');
+  await page.getByRole('textbox', { name: 'Workspace name' }).fill('Evidence review test');
+  await page.getByRole('textbox', { name: 'Workspace name' }).press('Enter');
+  await expect(page.getByText('Evidence review test', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Collapse assessment navigation' }).press('Enter');
+  await expect(page.getByRole('button', { name: 'Expand assessment navigation' })).toBeVisible();
+  await page.getByRole('button', { name: 'Expand assessment navigation' }).press('Enter');
+  await page.getByRole('button', { name: '2D Workflow DAG' }).press('Enter');
+  const nodes = page.locator('.react-flow__node');
+  await expect(nodes).toHaveCount(11);
+  await nodes.filter({ hasText: 'Solution Intake & Evidence' }).click();
+  await page.getByRole('button', { name: 'Open Solution Intake & Evidence' }).press('Enter');
   await page.getByLabel('Select evidence files').setInputFiles({
     name: 'tickets.csv', mimeType: 'text/csv', buffer: Buffer.from('month,count\nJune,7\n'),
   });
   await expect(page.getByText('Completed', { exact: true })).toBeVisible({ timeout: 25_000 });
   await page.getByRole('button', { name: 'Save and proceed to evidence review' }).press('Enter');
   await expect(page.getByRole('heading', { name: '2. Evidence Review & Citation Inspector' })).toBeVisible();
+  const okfArchive = page.getByRole('link', { name: 'Download OKF bundle' });
+  await expect(okfArchive).toBeVisible({ timeout: 25_000 });
+  const okfDownload = page.waitForEvent('download');
+  await okfArchive.press('Enter');
+  expect((await okfDownload).suggestedFilename()).toBe('enterprise-knowledge-okf.zip');
   const search = page.getByRole('textbox', { name: 'Search source excerpts' });
   await search.fill('June');
   await expect(page.getByText('June | 7', { exact: true }).first()).toBeVisible();
@@ -60,6 +89,9 @@ test('keyboard intake, evidence review, and independent scenario fork', async ({
   await expect(page.getByRole('heading', { name: 'Sizing and bill of materials' })).toBeVisible();
   await page.getByRole('button', { name: 'Isometric topology' }).press('Enter');
   await expect(page.getByRole('button', { name: 'Isometric topology' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('heading', { name: '3D cluster topology' })).toBeVisible();
+  await page.getByRole('button', { name: 'Managed model endpoint', exact: true }).press('Enter');
+  await expect(page.getByRole('button', { name: 'Managed model endpoint', exact: true })).toHaveAttribute('aria-pressed', 'true');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.getByRole('button', { name: '8. Lifecycle TCO & Approval' }).press('Enter');
   await expect(page.getByRole('heading', { name: '8. Lifecycle TCO & Approval' })).toBeVisible();
@@ -67,5 +99,22 @@ test('keyboard intake, evidence review, and independent scenario fork', async ({
   const download = page.waitForEvent('download');
   await page.getByRole('link', { name: 'Export proposal (.md)' }).press('Enter');
   expect((await download).suggestedFilename()).toBe('assessment.md');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.locator('[aria-label="Workspace view"]').getByRole('button', { name: 'Scenario Diff' }).press('Enter');
+  await expect(page.getByRole('grid', { name: 'Scenario comparison matrix' })).toBeVisible();
+  await expect(page.getByRole('img', { name: '12-month cumulative cost chart' })).toBeVisible();
+  await page.getByLabel('Compare with scenario').selectOption({ label: 'v1.1' });
+  await expect(page.getByText('Save an assessment in v1.1 to compare it.')).toBeVisible();
+  await page.getByLabel('Scenario version').selectOption({ label: 'v1.1' });
+  await page.getByRole('button', { name: '6. Pipeline & Infra Sizing' }).press('Enter');
+  await page.getByRole('spinbutton', { name: 'Input USD per million tokens' }).fill('6');
+  await page.getByRole('spinbutton', { name: 'Output USD per million tokens' }).fill('8');
+  await page.getByRole('button', { name: 'Calculate and save scenario' }).press('Enter');
+  await expect(page.getByRole('heading', { name: 'Sizing and bill of materials' })).toBeVisible();
+  await page.getByRole('group', { name: 'Workspace view' }).getByRole('button', { name: 'Scenario Diff' }).press('Enter');
+  await page.getByLabel('Compare with scenario').selectOption({ label: 'v1.0' });
+  const grid = page.getByRole('grid', { name: 'Scenario comparison matrix' });
+  await expect(grid.getByRole('columnheader', { name: 'v1.0' })).toBeVisible();
+  await expect(grid.getByRole('row', { name: /Monthly TCO/ }).getByRole('gridcell').nth(3)).toContainText(/\$/);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });

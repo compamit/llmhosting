@@ -4,6 +4,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
+from neo4j.exceptions import ServiceUnavailable, SessionExpired, TransientError
 from sqlalchemy import text
 from starlette.responses import Response
 from starlette.concurrency import run_in_threadpool
@@ -15,6 +16,8 @@ from app.assessment.models import ApprovalInput, AssessmentInput, BenchmarkImpor
 from app.assessment.pricing import AzurePriceRequest, fetch_azure_price
 from app.assessment.proposals import collect_proposal
 from app.core.security import Role
+from app.evidence.graph_store import EnterpriseSizingGraph
+from app.evidence.knowledge import recommendation
 
 
 router = APIRouter(prefix="/api/v1/workspaces/{workspace_id}", tags=["assessment"])
@@ -22,7 +25,7 @@ router = APIRouter(prefix="/api/v1/workspaces/{workspace_id}", tags=["assessment
 
 async def get_version(db, workspace_id, version_id):
     row = (await db.execute(
-        text("""SELECT v.id, v.version_label, v.dag_state,
+        text("""SELECT v.id, v.version_label, v.dag_state, v.evidence_revision, v.graph_sync_revision,
                        (SELECT jsonb_build_object(
                            'id', a.id, 'created_at', a.created_at, 'decision', a.decision,
                            'benchmark_id', a.benchmark_id, 'price_snapshot_id', a.price_snapshot_id,
@@ -66,7 +69,30 @@ async def workload_proposal(workspace_id: UUID, version_id: UUID, request: Reque
     async with request.app.state.db.connect() as db:
         await authorize(request, db, workspace_id, Role.reader)
         row = await get_version(db, workspace_id, version_id)
-        return await collect_proposal(db, workspace_id, row.dag_state)
+        proposal = await collect_proposal(db, workspace_id, row.dag_state, row.id)
+    if row.evidence_revision > 0:
+        graph = None
+        if row.graph_sync_revision == row.evidence_revision:
+            try:
+                graph = await request.app.state.graph_store.get_sizing_subgraph(workspace_id, row.id)
+            except (ServiceUnavailable, SessionExpired, TransientError):
+                pass
+        if graph is None or graph.revision != row.evidence_revision:
+            async with request.app.state.db.connect() as db:
+                await authorize(request, db, workspace_id, Role.reader)
+                payload = await db.scalar(text("""
+                    SELECT s.graph FROM okf_snapshots s JOIN assessment_versions v
+                      ON v.workspace_id = s.workspace_id AND v.id = s.version_id
+                    WHERE s.workspace_id = :ws AND s.version_id = :ver AND s.revision = :revision
+                      AND v.evidence_revision = s.revision
+                """), {"ws": workspace_id, "ver": row.id, "revision": row.evidence_revision})
+            if payload is not None:
+                graph = EnterpriseSizingGraph.model_validate(payload)
+        if graph and graph.revision == row.evidence_revision:
+            snapshot = row.dag_state.get("step3", {}).get("graph_recommendation", {})
+            _, graph_proposal = recommendation(graph, row.dag_state, snapshot.get("source_review_limited", False))
+            proposal["graph_recommendation"] = graph_proposal
+    return proposal
 
 
 async def evidence_links(db, workspace_id, row, payload):
@@ -81,7 +107,7 @@ async def evidence_links(db, workspace_id, row, payload):
                        "status": "accepted" if effective == previous["suggested_value"] else "overridden"}
     if not payload.selected_proposals:
         return links
-    proposal = await collect_proposal(db, workspace_id, row.dag_state)
+    proposal = await collect_proposal(db, workspace_id, row.dag_state, row.id)
     choices = {option["id"]: (field, option)
                for field in proposal["fields"] for option in field["options"]}
     paths = set()
@@ -241,7 +267,7 @@ async def members(workspace_id: UUID, request: Request):
     async with request.app.state.db.connect() as db:
         await authorize(request, db, workspace_id, Role.reader)
         result = await db.execute(
-            text("""SELECT u.id, u.username FROM workspace_members m JOIN users u ON u.id = m.user_id
+            text("""SELECT u.id, u.username, m.role FROM workspace_members m JOIN users u ON u.id = m.user_id
                     WHERE m.workspace_id = :wid AND u.is_active ORDER BY u.username"""), {"wid": workspace_id},
         )
         return [dict(row) for row in result.mappings()]
@@ -258,8 +284,10 @@ async def approve(workspace_id: UUID, version_id: UUID, request: Request, payloa
             raise HTTPException(409, "This scenario already has a recorded approval")
         outcome = await evaluate(db, workspace_id, row, payload.benchmark_id, payload.price_snapshot_id,
                                  payload.operational_owner_user_id, payload.operational_owner_team)
-        if outcome["revision"] != payload.assessment_revision or not outcome["ready"]:
-            raise HTTPException(409, {"message": "Approval is blocked", "gates": outcome["gates"]})
+        if outcome["revision"] != payload.assessment_revision:
+            raise HTTPException(409, "Assessment revision changed. Reload before approving.")
+        if not outcome["ready"]:
+            raise HTTPException(422, {"message": "Approval is blocked", "gates": outcome["gates"]})
         record = await db.scalar(
             text("""INSERT INTO approval_events (workspace_id, version_id, benchmark_id, price_snapshot_id,
                             operational_owner_user_id, operational_owner_team, readiness_checklist, approved_by, notes)
@@ -273,7 +301,7 @@ async def approve(workspace_id: UUID, version_id: UUID, request: Request, payloa
              "notes": payload.notes},
         )
         if record is None:
-            raise HTTPException(409, "Price snapshot expired before approval")
+            raise HTTPException(422, "Price snapshot expired before approval")
         return {"id": record, "status": "approved"}
 
 
