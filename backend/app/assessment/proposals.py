@@ -4,6 +4,8 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from statistics import mean
+from uuid import UUID
 
 from sqlalchemy import text
 
@@ -202,5 +204,91 @@ async def collect_proposal(db, workspace_id, state, version_id):
         {"wid": workspace_id, "ver": version_id, "pattern": pattern, "reviewed": list(reviews), "limit": MAX_REFERENCES + 1},
     )).mappings().all()
     brief = state.get("step1", {}).get("desired_solution", {}).get("value", "")
-    return proposal_version(str(brief), [dict(row) for row in rows[:MAX_REFERENCES]], reviews,
-                            len(rows) > MAX_REFERENCES)
+    proposal = proposal_version(str(brief), [dict(row) for row in rows[:MAX_REFERENCES]], reviews,
+                                len(rows) > MAX_REFERENCES)
+    graph = await db.scalar(text("""
+        SELECT s.graph FROM okf_snapshots s JOIN assessment_versions v
+          ON v.workspace_id = s.workspace_id AND v.id = s.version_id AND s.revision = v.evidence_revision
+        WHERE s.workspace_id = :wid AND s.version_id = :ver
+    """), {"wid": workspace_id, "ver": version_id})
+    if graph:
+        await add_workbook_drivers(db, workspace_id, version_id, proposal, graph)
+    return proposal
+
+
+def workbook_driver_candidates(graph):
+    """Use month-aligned counts. Leave unknown headcount and token sizes unresolved."""
+    series = defaultdict(lambda: defaultdict(lambda: defaultdict(set)))
+    source_ids = defaultdict(set)
+    scope_refs = set()
+    for node in graph["nodes"]:
+        attrs = node.get("attributes", {})
+        if node["kind"] == "ServiceEngagement" and attrs.get("scope"):
+            scope_refs.update(node["source_ref_ids"])
+        key, period = attrs.get("series"), attrs.get("period")
+        metric = attrs.get("metric")
+        value = attrs.get("value")
+        if key and period and metric in {"monthly_intake_volume", "support_active_users"} and isinstance(value, int):
+            series[key][metric][period].add(value)
+            source_ids[key].update(node["source_ref_ids"])
+    for key, metrics in sorted(series.items()):
+        volumes, population = metrics["monthly_intake_volume"], metrics["support_active_users"]
+        if not volumes or any(len(values) != 1 for values in volumes.values()):
+            continue
+        fields = {"interval seconds": 22 * 8 * 3600}
+        if set(volumes) <= set(population) and all(len(population[month]) == 1 for month in volumes):
+            agents = round(mean(next(iter(population[month])) for month in volumes))
+            if 1 <= agents <= 100_000_000:
+                fields["active users"] = agents
+                turns = round(mean(next(iter(counts)) for counts in volumes.values()) / agents, 6)
+                if 0 < turns <= 100_000:
+                    fields["turns per user"] = turns
+        if any(counts for counts in volumes.values()):
+            yield fields, sorted(source_ids[key])[:8], sorted(scope_refs)[:4]
+
+
+async def add_workbook_drivers(db, workspace_id, version_id, proposal, graph):
+    candidates = list(workbook_driver_candidates(graph))
+    references = {UUID(ref) for _, primary, context in candidates for ref in [*primary, *context]}
+    if not references:
+        return
+    rows = (await db.execute(text("""
+        SELECT r.id, r.artifact_id, a.file_name, r.locator, r.extracted_quote
+        FROM evidence_references r JOIN evidence_artifacts a
+          ON a.workspace_id = r.workspace_id AND a.id = r.artifact_id
+        JOIN version_evidence v ON v.workspace_id = r.workspace_id AND v.artifact_id = r.artifact_id
+        WHERE v.workspace_id = :wid AND v.version_id = :ver AND r.id = ANY(CAST(:ids AS uuid[]))
+    """), {"wid": workspace_id, "ver": version_id, "ids": list(references)})).mappings()
+    sources = {str(row["id"]): {"kind": "artifact", "file_name": row["file_name"], "locator": row["locator"],
+                              "status": "extracted", "reference_id": str(row["id"]), "artifact_id": str(row["artifact_id"]),
+                              "excerpt": (row["extracted_quote"] or "")[:500]} for row in rows}
+    explicit_paths = {item["path"] for item in proposal["fields"]}
+    explicit_users = {option["value"] for field in proposal["fields"] if field["path"] == "expected.active_users"
+                      for option in field["options"]}
+    derived = {}
+    for values, primary, context in candidates:
+        evidence = [sources[ref] for ref in [*primary, *context] if ref in sources]
+        if not evidence:
+            continue
+        for alias, value in values.items():
+            if alias == "turns per user" and explicit_users and explicit_users != {values["active users"]}:
+                continue
+            definition = METRICS[alias]
+            path = f"expected.{definition.field}"
+            if path in explicit_paths:
+                continue
+            reason = {
+                "interval_seconds": "Planning assumption of 22 working days at 8 hours per day.",
+                "active_users": "Average reported support headcount for months with ticket data. Confirm active user coverage.",
+                "turns_per_user": "Average monthly tickets divided by matching support headcount, assuming one workflow turn per ticket.",
+            }[definition.field]
+            field = derived.setdefault(path, {"path": path, "label": definition.label, "units": definition.units,
+                                              "options": [], "reason": reason})
+            key = hashlib.sha256(json.dumps([path, value, evidence], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            if not any(option["id"] == key for option in field["options"]):
+                field["options"].append({"id": key, "path": path, "value": value, "sources": evidence, "status": "inferred"})
+    proposal["fields"].extend(derived.values())
+    resolved = {label for path, label in (("expected.active_users", "Active users"),
+                ("expected.interval_seconds", "Observation window"), ("expected.turns_per_user", "Turns per active user"))
+                if path in derived}
+    proposal["missing_expected"] = [label for label in proposal["missing_expected"] if label not in resolved]

@@ -107,6 +107,9 @@ progress { display: block; width: 100%; max-width: 100px; accent-color: #52d8eb;
   border-radius: 8px; padding: 9px; overflow-wrap: anywhere; }
 .source-button { display: grid; grid-template-columns: auto 1fr; gap: 8px; align-items: center; }
 .source-button strong { display: block; font-size: .84rem; margin-bottom: 5px; }
+.citation-preview { position: relative; margin: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; }
+.citation-preview img { display: block; width: 100%; height: auto; }
+.ocr-highlight { position: absolute; border: 2px solid #06b6d4; background: #06b6d42b; pointer-events: none; }
 .source-button svg { color: var(--accent); }
 .reference-button > div { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
 .reference-button > span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: .87rem; }

@@ -78,6 +78,8 @@ class CreateWorkspaceInput:
     name: str | None = None
     org_name: str | None = None
     website_url: str | None = None
+    industry: str | None = None
+    sub_industry: str | None = None
 
 
 @strawberry.enum
@@ -305,6 +307,7 @@ class Mutation:
                 }
                 if plan := version.dag_state.get("plan"):
                     plan["stale"] = True
+                await advance_evidence(db, workspace_id, version_id, user_id)
             return await save_state(db, version, 2)
 
     @strawberry.mutation
@@ -366,8 +369,12 @@ class Mutation:
         supplied_name = (input.name or "").strip()
         org_name = (input.org_name or "").strip() or None
         website = (input.website_url or "").strip() or None
+        industry = (input.industry or "").strip() or None
+        sub_industry = (input.sub_industry or "").strip() or None
         if not 1 <= len(solution) <= 20000 or len(supplied_name) > 150 or len(org_name or "") > 150:
             raise GraphQLError("Invalid workspace input", extensions={"code": "BAD_USER_INPUT"})
+        if max(len(industry or ""), len(sub_industry or "")) > 100:
+            raise GraphQLError("Industry fields exceed 100 characters", extensions={"code": "BAD_USER_INPUT"})
         if len(website or "") > 2048:
             raise GraphQLError("Website URL exceeds 2048 characters", extensions={"code": "BAD_USER_INPUT"})
         if website:
@@ -380,11 +387,11 @@ class Mutation:
         async with ctx.authorized_db(write=True) as (db, user_id):
             result = await db.execute(
                 text("""INSERT INTO workspaces
-                    (name, desired_solution, name_is_auto_generated, org_name, website_url, created_by)
-                    VALUES (:name, :solution, :generated, :org_name, :website, :uid)
+                    (name, desired_solution, name_is_auto_generated, org_name, website_url, industry, sub_industry, created_by)
+                    VALUES (:name, :solution, :generated, :org_name, :website, :industry, :sub_industry, :uid)
                     RETURNING id, name, desired_solution, name_is_auto_generated"""),
                 {"name": name, "solution": solution, "generated": not supplied_name,
-                 "org_name": org_name, "website": website, "uid": user_id},
+                 "org_name": org_name, "website": website, "industry": industry, "sub_industry": sub_industry, "uid": user_id},
             )
             row = result.one()
             params = {"wid": row.id, "uid": user_id}
@@ -394,16 +401,22 @@ class Mutation:
             )
             version_id = await db.scalar(
                 text("""INSERT INTO assessment_versions (workspace_id, version_label, dag_state, created_by)
-                        VALUES (:wid, 'v1.0', jsonb_build_object('enterprise_profile', '{}'::jsonb, 'step1',
+                        VALUES (:wid, 'v1.0', jsonb_build_object('enterprise_profile', '{}'::jsonb,
+                            'enterprise_context', CAST(:context AS jsonb), 'step1',
                             jsonb_build_object('desired_solution', jsonb_build_object(
                                 'value', CAST(:solution AS text), 'units', 'text',
                                 'status', 'user_overridden', 'source_ref_ids', '[]'::jsonb,
                                 'revision', 1))), :uid)
                         RETURNING id"""),
-                {**params, "solution": solution},
+                {**params, "solution": solution, "context": json.dumps({
+                    key: value for key, value in {"organization_name": org_name, "website_url": website,
+                                                   "industry": industry, "sub_industry": sub_industry}.items() if value
+                })},
             )
             if website:
                 await queue_public_evidence(db, row.id, version_id, user_id, website)
+            elif org_name or industry or sub_industry:
+                await advance_evidence(db, row.id, version_id, user_id)
         return workspace_view(row, "admin", version_id)
 
     @strawberry.mutation

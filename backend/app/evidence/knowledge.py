@@ -8,7 +8,7 @@ from sqlalchemy import text
 from app.evidence.graph_store import EnterpriseSizingGraph
 from app.evidence.jobs import queue_job
 from app.evidence.okf_compiler import Source, compile_graph, render_okf
-from app.assessment.proposals import candidates
+from app.assessment.proposals import METRICS, candidates, workbook_driver_candidates
 
 
 async def advance_evidence(db, workspace_id, version_id, user_id):
@@ -24,19 +24,25 @@ async def advance_evidence(db, workspace_id, version_id, user_id):
 
 async def prepare_synthesis(engine, job, settings):
     async with engine.connect() as db:
+        state = await db.scalar(text("""
+            SELECT dag_state FROM assessment_versions WHERE workspace_id = :ws AND id = :ver AND evidence_revision = :revision
+        """), {"ws": job.workspace_id, "ver": job.version_id, "revision": job.base_revision})
         rows = (await db.execute(text("""
             SELECT r.id, r.artifact_id, a.file_name, r.locator, r.extracted_quote AS quote,
-                   r.extracted_claim->'value' AS value, v.dag_state->'step2'->'reviews'->(r.id::text) AS review
+                   r.extracted_claim->'value' AS value, r.extracted_claim->'context' AS context,
+                   COALESCE(r.extracted_claim->'tabular_metrics', '[]'::jsonb) AS metrics,
+                   v.dag_state->'step2'->'reviews'->(r.id::text) AS review
             FROM version_evidence ve JOIN evidence_artifacts a
               ON a.workspace_id = ve.workspace_id AND a.id = ve.artifact_id
             JOIN evidence_references r ON r.workspace_id = a.workspace_id AND r.artifact_id = a.id
             JOIN assessment_versions v ON v.workspace_id = ve.workspace_id AND v.id = ve.version_id
             WHERE ve.workspace_id = :ws AND ve.version_id = :ver AND v.evidence_revision = :revision
               AND a.processing_status = 'succeeded' AND length(r.extracted_quote) > 0
-            ORDER BY r.source_order NULLS LAST, a.created_at, a.id, r.id LIMIT 1201
+              AND r.extracted_claim->>'kind' <> 'cover_metadata'
+            ORDER BY (r.extracted_claim ? 'tabular_metrics') DESC, r.source_order NULLS LAST, a.created_at, a.id, r.id LIMIT 1201
         """), {"ws": job.workspace_id, "ver": job.version_id, "revision": job.base_revision})).mappings().all()
         profiles = {}
-        if settings and settings.knowledge_llm_model:
+        if settings and settings.knowledge_llm_enabled and settings.knowledge_llm_model:
             for row in (await db.execute(text("""
                 SELECT a.id, a.tabular_profile FROM version_evidence ve JOIN evidence_artifacts a
                   ON a.workspace_id = ve.workspace_id AND a.id = ve.artifact_id
@@ -50,6 +56,14 @@ async def prepare_synthesis(engine, job, settings):
                     "numeric_columns": sheet["numeric_columns"][:40],
                 } for sheet in row["tabular_profile"][:8]]
     sources = []
+    if state:
+        intake = state.get("step1", {}).get("desired_solution", {}).get("value", "")
+        fields = state.get("enterprise_context", {})
+        brief = "\n".join([str(intake), *[f"{name.replace('_', ' ')}: {value}" for name, value in fields.items()]])[:12_000]
+        if brief.strip():
+            sources.append(Source(id=uuid5(job.version_id, "solution-brief"), artifact_id=job.version_id,
+                                  file_name="Solution brief", locator={"section": "Desired solution"},
+                                  quote=brief, value=brief, source_kind="brief", reviewed=True))
     for row in rows[:1200]:
         source = Source.model_validate(row)
         review = row["review"] or {}
@@ -88,6 +102,19 @@ def recommendation(graph, state, limited):
             route_signals.extend(str(ref) for ref in node.source_ref_ids)
     ranges = {key: {"range_low": min(values), "range_high": max(values), "basis": "cited evidence"}
               for key, values in by_path.items()}
+    inferred = defaultdict(list)
+    for fields, primary, context in workbook_driver_candidates(graph.model_dump(mode="json")):
+        for alias, value in fields.items():
+            if alias == "turns per user" and by_path.get("expected.active_users") not in (None, {fields["active users"]}):
+                continue
+            inferred[f"expected.{METRICS[alias].field}"].append(value)
+        refs.update([*primary, *context])
+    for path, values in inferred.items():
+        if path not in ranges:
+            ranges[path] = {"range_low": min(values), "range_high": max(values),
+                            "basis": "workbook evidence and planning assumptions"}
+            if path in gaps:
+                gaps.remove(path)
     inputs = state.get("plan", {}).get("inputs", {}).get("cases", [])
     cases = {item["name"]: item for item in inputs}
     for path in gaps:
@@ -131,6 +158,10 @@ async def publish_synthesis(db, storage, job, version, prepared):
         return
     state = version.dag_state
     profile, suggested = recommendation(graph, state, limited)
+    for field, value in state.get("enterprise_context", {}).items():
+        profile[field] = [{"value": value, "status": "user_overridden", "source_ref_ids": [
+            str(uuid5(job.version_id, "solution-brief")),
+        ]}]
     state["enterprise_profile"] = profile
     state.setdefault("step2", {})["knowledge"] = {"revision": graph.revision, "concept_count": len(graph.nodes)}
     state.setdefault("step3", {})["graph_recommendation"] = suggested

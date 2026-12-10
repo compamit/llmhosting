@@ -183,7 +183,9 @@ async def knowledge_status(workspace_id: UUID, version_id: UUID, request: Reques
         result = dict(row)
         if (result["knowledge"] or {}).get("revision") != result["evidence_revision"]:
             result.update(knowledge=None, profile=None)
-        return result
+    result["graph_backend"] = request.app.state.settings.graph_backend
+    result["graph_healthy"] = await request.app.state.graph_store.healthy()
+    return result
 
 
 @router.get("/workspaces/{workspace_id}/artifacts")
@@ -256,6 +258,24 @@ async def download(workspace_id: UUID, artifact_id: UUID, request: Request):
         "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}",
         "X-Content-Type-Options": "nosniff",
     })
+
+
+@router.get("/workspaces/{workspace_id}/artifacts/{artifact_id}/references/{reference_id}/preview")
+async def image_preview(workspace_id: UUID, artifact_id: UUID, reference_id: UUID, request: Request):
+    state = request.app.state
+    async with state.db.connect() as db:
+        await authorize(request, db, workspace_id, Role.reader)
+        preview = await db.scalar(text("""
+            SELECT extracted_claim->>'preview_id' FROM evidence_references
+            WHERE workspace_id = :ws AND artifact_id = :artifact AND id = :reference
+        """), {"ws": workspace_id, "artifact": artifact_id, "reference": reference_id})
+        if preview is None:
+            raise HTTPException(404, "Image preview not found")
+    try:
+        data = await state.storage.read(workspace_id, UUID(preview))
+    except FileNotFoundError:
+        raise HTTPException(404, "Image preview not found") from None
+    return Response(data, media_type="image/png", headers={"X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/jobs/{job_id}/events")

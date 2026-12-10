@@ -84,7 +84,7 @@ async def test_model_facts_need_verbatim_citations_and_resolve_across_documents(
     client = httpx.AsyncClient
     monkeypatch.setattr("app.evidence.okf_compiler.httpx.AsyncClient",
                         lambda **options: client(transport=httpx.MockTransport(reply), **options))
-    config = settings().model_copy(update={"knowledge_llm_model": "fixture-model",
+    config = settings().model_copy(update={"knowledge_llm_enabled": True, "knowledge_llm_model": "fixture-model",
                                           "knowledge_llm_api_key": SecretStr("fixture-key")})
     graph = await compile_graph(1, sources, config)
     atlas = next(node for node in graph.nodes if node.title == "Atlas")
@@ -119,6 +119,14 @@ def test_cited_okf_synthesis_scoped_fork_and_graph(monkeypatch, tmp_path, backen
     doc.save(word)
     wb = Workbook()
     wb.active.append(["Expected active users", 70])
+    wb.active.title = "Explicit metrics"
+    cover = wb.create_sheet("Cover Page", 0)
+    cover.append([None, "Annexure F", None])
+    monthly = wb.create_sheet("Monthly App Support")
+    monthly.append(["Support engagement volumes"])
+    monthly.append(["Month", "Incidents", "Service Requests", "Support Agents"])
+    monthly.append(["June", 3100, 400, 70])
+    monthly.append(["July", 3200, 300, 70])
     workbook = io.BytesIO()
     wb.save(workbook)
 
@@ -171,13 +179,20 @@ def test_cited_okf_synthesis_scoped_fork_and_graph(monkeypatch, tmp_path, backen
             assert yaml.safe_load(archive.read("index.md").decode().split("---")[1])["okf_version"] == "0.3"
             concepts = [yaml.safe_load(archive.read(name).decode().split("---")[1]) for name in archive.namelist()
                         if name.startswith("concepts/")]
-        metric = next(item for item in concepts if item["x-architect-attributes"].get("value") == 70)
+        metric = next(item for item in concepts if item["x-architect-attributes"].get("path") == "expected.active_users"
+                      and item["x-architect-attributes"].get("value") == 70)
         assert {item["file_name"] for item in metric["x-architect-citations"]} == {"https://example.org/", "volumes.xlsx"}
         proposal = client.get(f"{base}/workload-proposal").json()
         assert proposal["graph_recommendation"]["hosting_track"] == "self_hosted"
         assert "app_support" in proposal["graph_recommendation"]["service_scopes"]
         assert proposal["graph_recommendation"]["ranges"]["expected.active_users"]["range_high"] == 70
         assert proposal["fields"][0]["options"][0]["value"] == 70
+        fields = {field["path"]: field for field in proposal["fields"]}
+        turns = fields["expected.turns_per_user"]["options"][0]
+        assert turns["value"] == 50 and turns["status"] == "inferred"
+        assert fields["expected.interval_seconds"]["options"][0]["value"] == 633_600
+        assert {citation["file_name"] for citation in turns["sources"]} >= {"services.docx", "volumes.xlsx"}
+        assert "expected.user_tokens" in proposal["graph_recommendation"]["missing_metrics"]
         replay = client.get(f"/api/v1/jobs/{url.json()['job_id']}/events", headers={"Last-Event-ID": "2"})
         assert "event: completed" in replay.text and "id: 1" not in replay.text
 

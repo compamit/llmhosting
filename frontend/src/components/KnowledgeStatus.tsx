@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Alert, Button } from '@mui/material';
+import { Alert, Button, Chip } from '@mui/material';
 import { describeError, request } from '../api';
 
 type Status = {
@@ -7,6 +7,8 @@ type Status = {
   graph_sync_revision: number;
   knowledge: { concept_count: number } | null;
   status: string | null;
+  graph_backend: 'neo4j' | 'postgres';
+  graph_healthy: boolean;
   profile: Record<string, { value: string; source_ref_ids: string[] }[]> | null;
 };
 
@@ -40,6 +42,9 @@ export function KnowledgeStatus({ workspaceId, versionId, readOnly }: {
   return <section className="glass-panel panel-body brief" aria-label="Enterprise knowledge">
     <div className="topology-actions" style={{ alignItems: 'center', gap: 8, marginBottom: 0 }}>
       <strong>Enterprise knowledge</strong>
+      {record && <Chip size="small" variant="outlined" color={record.graph_healthy ? 'info' : 'warning'}
+        label={record.graph_backend === 'postgres' ? 'PostgreSQL graph' :
+          record.graph_healthy ? 'Neo4j connected' : 'Neo4j unavailable'} />}
       <span role="status">{record?.status === 'failed' ? 'Processing failed' : active ? 'Processing evidence…' :
         record?.knowledge ? `${record.knowledge.concept_count} concepts` : 'No bundle available'}</span>
       {record?.knowledge && <Button component="a" href={`${endpoint}/okf-bundle`}>Download OKF bundle</Button>}

@@ -136,8 +136,32 @@ OpenAI extraction. This sends a bounded sample of evidence excerpts and
 tabular statistics to the configured model. Enable it only for data approved
 for that provider.
 
-Images retain their source locations and available metadata for review.
-OCR and image interpretation still require a separate parser or vision service.
+OCR runs offline in the worker for standalone PNG/JPEG, scanned PDF pages,
+PDF figures, and DOCX images. The citation inspector shows a reviewable crop,
+line highlight, source location, confidence, and surrounding headings, captions,
+or text where available. Re-upload older evidence to run the new OCR pipeline.
+The `OCR_MAX_REGIONS` setting controls how many visual regions can be read per upload.
+
+To interpret charts, diagrams, or screenshots, configure `VISION_MODEL` and
+`VISION_API_KEY` in the worker's `.env`. Interpretations appear separately from
+the OCR transcription and require confirmation. They are optional, and an
+unreachable vision provider does not discard the local OCR transcription.
+
+The knowledge and vision providers default to OpenAI. Set
+`KNOWLEDGE_LLM_BASE_URL` or `VISION_BASE_URL` for an OpenAI-compatible
+deployment supporting structured outputs. For a locally hosted unauthenticated
+endpoint, set the corresponding `KNOWLEDGE_LLM_AUTH` or `VISION_AUTH` to
+`none`. For an Azure OpenAI v1 endpoint, use its `/openai/v1` base and
+`api-key` authentication. Use model endpoints approved to process the evidence.
+
+Step 2 reports the active graph backend. PostgreSQL remains the default.
+To run Neo4j locally, configure `GRAPH_BACKEND=neo4j`,
+`NEO4J_URI=bolt://127.0.0.1:7687`, and `NEO4J_PASSWORD` before starting.
+
+Monthly ticket and support-headcount columns on data sheets can seed Step 3.
+Cited proposals use matching months, a 22-day and eight-hour working-month
+assumption, and one workflow turn per ticket. Token estimates still require
+representative workload evidence or user input.
 
 ## Dark Spatial Glassmorphism workspace
 

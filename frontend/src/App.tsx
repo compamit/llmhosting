@@ -62,7 +62,9 @@ function Hub({ workspaces, created }: { workspaces: Workspace[]; created: (works
     try {
       const data = await gql<{ createWorkspace: Workspace }>(
         `mutation ($input: CreateWorkspaceInput!) { createWorkspace(input: $input) { ${workspaceFields} } }`,
-        { input: { desiredSolution: values.get('solution'), name: values.get('name') || null } },
+        { input: { desiredSolution: values.get('solution'), name: values.get('name') || null,
+          orgName: values.get('organization') || null, websiteUrl: values.get('website') || null,
+          industry: values.get('industry') || null, subIndustry: values.get('subIndustry') || null } },
       );
       created(data.createWorkspace);
     } catch (e) { setError(describeError(e)); } finally { setBusy(false); }
@@ -77,6 +79,14 @@ function Hub({ workspaces, created }: { workspaces: Workspace[]; created: (works
       <TextField label="Desired solution" name="solution" multiline minRows={3} required
         inputProps={{ maxLength: 20000 }} />
       <TextField label="Workspace name (optional)" name="name" inputProps={{ maxLength: 150 }} />
+      <details><summary>Enterprise context (optional)</summary>
+        <div className="assessment-form" style={{ marginTop: 12 }}>
+          <TextField label="Organization name" name="organization" inputProps={{ maxLength: 150 }} />
+          <TextField label="Public website URL" name="website" type="url" inputProps={{ maxLength: 2048 }} />
+          <TextField label="Industry" name="industry" inputProps={{ maxLength: 100 }} />
+          <TextField label="Sub-industry" name="subIndustry" inputProps={{ maxLength: 100 }} />
+        </div>
+      </details>
       <Button className="primary-action" variant="contained" type="submit" disabled={busy}>Create workspace</Button>
     </form>}
     <div className="workspace-grid">

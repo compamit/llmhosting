@@ -96,7 +96,7 @@ function Ensure-Tools {
     if ($LASTEXITCODE -ne 0) { throw 'Start Docker Desktop and verify that docker info works.' }
     Push-Location $Backend
     try {
-        $check = 'import uvicorn, app.main, reportlab, neo4j, yaml'
+        $check = 'import uvicorn, app.main, reportlab, neo4j, yaml, rapidocr, onnxruntime'
         if ($Action -eq 'test') { $check += ', pytest, pytest_asyncio' }
         $install = $InstallDependencies
         if (-not $install) {
@@ -308,6 +308,8 @@ function Test-LocalStack {
         POSTGRES_PASSWORD = $password
         ARCHITECT_API_PROXY = "http://127.0.0.1:$testApi"; ARCHITECT_UI_PORT = $testUi
         ARCHITECT_TEST_PREVIEW = '1'; PLAYWRIGHT_OUTPUT_DIR = (Join-Path $logs 'browser')
+        ARCHITECT_OCR_FIXTURES = (Join-Path $logs 'ocr-fixtures')
+        VISION_ENABLED = 'false'; KNOWLEDGE_LLM_ENABLED = 'false'
         PYTHONDONTWRITEBYTECODE = '1'
     }
     if ($TestNeo4j) {
@@ -329,6 +331,7 @@ function Test-LocalStack {
             }
             Initialize-Schema $compose
             Invoke-Native $Python @('-B', '-m', 'pytest', 'backend/tests', '-q')
+            Invoke-Native $Python @('-B', (Join-Path $Backend 'tests/visual_fixtures.py'), $testSettings.ARCHITECT_OCR_FIXTURES)
             Push-Location $Frontend
             try { Invoke-Native 'npm.cmd' @('run', 'build') } finally { Pop-Location }
             Start-Backend $testApi $logs

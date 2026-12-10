@@ -13,7 +13,10 @@ function excerptText(value: unknown): string {
 }
 
 function location(locator: Record<string, unknown>) {
-  return Object.entries(locator).filter(([name]) => name !== 'bbox')
+  const order = ['page', 'scan', 'block', 'section_block', 'sheet', 'table', 'row', 'cell', 'image', 'ocr_line'];
+  const rank = (key: string) => order.includes(key) ? order.indexOf(key) : order.length;
+  return Object.entries(locator).filter(([name]) => !['bbox', 'image_box'].includes(name))
+    .sort(([left], [right]) => rank(left) - rank(right))
     .map(([key, value]) => `${key.replaceAll('_', ' ')} ${String(value)}`).join(' · ');
 }
 
@@ -101,7 +104,8 @@ export default function EvidenceInspectorView({ artifacts, endpoint, workspace, 
             {rows.map((entry) => <button key={entry.id} className={`reference-button ${selection?.id === entry.id ? 'selected' : ''}`}
               aria-pressed={selection?.id === entry.id} onClick={() => setReferenceId(entry.id)}>
               <div><span className="locator">{location(entry.locator)}</span>
-                <Status value={reviews[entry.id]?.status ?? (entry.extracted_claim.value == null ? 'pending_confirmation' : 'extracted')} /></div>
+                <Status value={reviews[entry.id]?.status ?? entry.extracted_claim.status ??
+                  (entry.extracted_claim.value == null ? 'pending_confirmation' : 'extracted')} /></div>
               <span>{excerptText(reviews[entry.id]?.value ?? entry.extracted_claim.value) || 'Image source'}</span>
             </button>)}
             {!rows.length && <p className="empty">{!source ? 'Select a source to inspect.' :
@@ -118,7 +122,32 @@ export default function EvidenceInspectorView({ artifacts, endpoint, workspace, 
           {selection && source ? <>
             <strong>{source.file_name}</strong>
             <span className="locator">{location(selection.locator)}</span>
+            {selection.extracted_claim.preview_id && <figure className="citation-preview">
+              <img alt="Visual evidence preview" src={`${endpoint}/${source.id}/references/${selection.id}/preview`} />
+              {Array.isArray(selection.locator.image_box) && (() => {
+                const [left, top, right, bottom] = selection.locator.image_box as number[];
+                return <span aria-hidden="true" className="ocr-highlight" style={{
+                  left: `${left * 100}%`, top: `${top * 100}%`,
+                  width: `${(right - left) * 100}%`, height: `${(bottom - top) * 100}%`,
+                }} />;
+              })()}
+            </figure>}
+            {selection.extracted_claim.kind === 'ocr_text' &&
+              <span className="locator">OCR transcription · {Math.round((selection.extracted_claim.confidence ?? 0) * 100)}% engine confidence</span>}
             <pre>{selection.extracted_quote ?? 'This citation identifies an image in the original source.'}</pre>
+            {!!Object.keys(selection.extracted_claim.context ?? {}).length && <details open>
+              <summary>Surrounding context</summary>
+              <dl>{Object.entries(selection.extracted_claim.context ?? {}).map(([key, value]) =>
+                <div key={key}><dt>{key.replaceAll('_', ' ')}</dt><dd>{value}</dd></div>)}</dl>
+            </details>}
+            {selection.extracted_claim.interpretation && <section aria-label="Image interpretation">
+              <strong>Image interpretation · {selection.extracted_claim.interpretation.category}</strong>
+              <p>{selection.extracted_claim.interpretation.summary}</p>
+              <ul>{selection.extracted_claim.interpretation.observations.map((value, index) =>
+                <li key={index}>{value}</li>)}</ul>
+            </section>}
+            {selection.extracted_claim.vision_status === 'provider_unavailable' &&
+              <p>Image interpretation was unavailable. OCR results are listed separately.</p>}
             {selectedReview && <><Status value={selectedReview.status} />
               <p className="review-value">{excerptText(selectedReview.value)}</p>
               {selectedReview.rationale && <p>{selectedReview.rationale}</p>}</>}

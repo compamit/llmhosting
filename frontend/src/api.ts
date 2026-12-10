@@ -36,7 +36,11 @@ export interface EvidenceReference {
   id: string;
   locator: Record<string, unknown>;
   extracted_quote: string | null;
-  extracted_claim: { kind: string; value?: unknown };
+  extracted_claim: {
+    kind: string; value?: unknown; status?: string; preview_id?: string; confidence?: number;
+    context?: Record<string, string>; ocr_status?: string; vision_status?: string;
+    interpretation?: { category: string; summary: string; observations: string[] };
+  };
 }
 
 export class ApiError extends Error {

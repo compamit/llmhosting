@@ -65,6 +65,7 @@ class CitedContext(BaseModel):
 
 
 class GraphStoreProvider(Protocol):
+    async def healthy(self) -> bool: ...
     async def upsert_okf_bundle(self, workspace_id: UUID, version_id: UUID, okf_bundle: EnterpriseSizingGraph) -> bool: ...
     async def get_sizing_subgraph(self, workspace_id: UUID, version_id: UUID) -> EnterpriseSizingGraph | None: ...
     async def get_missing_volumetric_gaps(self, workspace_id: UUID, version_id: UUID) -> list[GraphGap]: ...
@@ -87,6 +88,8 @@ def cosine(first: list[float] | None, second: list[float] | None) -> float:
 
 
 class GraphQueries:
+    async def healthy(self) -> bool:
+        return True
     async def get_sizing_subgraph(self, workspace_id: UUID, version_id: UUID) -> EnterpriseSizingGraph | None:
         raise NotImplementedError
 
@@ -205,6 +208,17 @@ class Neo4jGraphStore(GraphQueries):
                 f"CREATE CONSTRAINT {label}_namespace IF NOT EXISTS FOR (n:{label}) REQUIRE ({properties}) IS UNIQUE",
                 database_=self.database,
             )
+
+    async def healthy(self) -> bool:
+        import asyncio
+        from neo4j.exceptions import Neo4jError, DriverError
+
+        try:
+            async with asyncio.timeout(3):
+                await self.driver.verify_connectivity()
+        except (DriverError, Neo4jError, OSError, TimeoutError):
+            return False
+        return True
 
     async def upsert_okf_bundle(self, workspace_id: UUID, version_id: UUID, okf_bundle: EnterpriseSizingGraph) -> bool:
         if not await self.scope_exists(workspace_id, version_id):

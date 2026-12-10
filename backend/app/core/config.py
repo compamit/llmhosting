@@ -32,6 +32,15 @@ class Settings(BaseSettings):
     neo4j_database: str = "neo4j"
     knowledge_llm_model: str | None = None
     knowledge_llm_api_key: SecretStr | None = None
+    knowledge_llm_enabled: bool = True
+    knowledge_llm_base_url: str = "https://api.openai.com/v1"
+    knowledge_llm_auth: Literal["bearer", "api-key", "none"] = "bearer"
+    vision_model: str | None = None
+    vision_api_key: SecretStr | None = None
+    vision_enabled: bool = True
+    vision_base_url: str = "https://api.openai.com/v1"
+    vision_auth: Literal["bearer", "api-key", "none"] = "bearer"
+    ocr_max_regions: int = Field(default=48, ge=1, le=200)
 
     @model_validator(mode="after")
     def validate_graph_credentials(self):
@@ -39,11 +48,23 @@ class Settings(BaseSettings):
             self.neo4j_password is None or not self.neo4j_password.get_secret_value().strip()
         ):
             raise ValueError("NEO4J_PASSWORD is required when GRAPH_BACKEND=neo4j")
-        if self.knowledge_llm_model and (
+        if self.knowledge_llm_enabled and self.knowledge_llm_model and self.knowledge_llm_auth != "none" and (
             self.knowledge_llm_api_key is None or not self.knowledge_llm_api_key.get_secret_value().strip()
         ):
             raise ValueError("KNOWLEDGE_LLM_API_KEY is required when KNOWLEDGE_LLM_MODEL is set")
+        if self.vision_enabled and self.vision_model and self.vision_auth != "none" and (
+            self.vision_api_key is None or not self.vision_api_key.get_secret_value().strip()
+        ):
+            raise ValueError("VISION_API_KEY is required when VISION_MODEL is set")
         return self
+
+    @field_validator("knowledge_llm_base_url", "vision_base_url")
+    @classmethod
+    def validate_model_url(cls, value: str) -> str:
+        url = urlsplit(value)
+        if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.query or url.fragment:
+            raise ValueError("Model base URLs must be HTTP(S) URLs without credentials, queries, or fragments")
+        return value.rstrip("/")
 
     @field_validator("jwt_secret")
     @classmethod

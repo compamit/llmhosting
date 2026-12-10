@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 from pathlib import PurePath
+from uuid import uuid5
 
 import httpx
 from sqlalchemy import text
@@ -88,7 +89,7 @@ async def process_one(engine, storage, policy=None, *, graph_store=None, setting
                 error = "STORAGE_CHECKSUM_MISMATCH"
             else:
                 suffix = PurePath(job.file_name).suffix.lower()
-                extracted = await asyncio.to_thread(extract, suffix, data)
+                extracted = await asyncio.to_thread(extract, suffix, data, settings)
                 if suffix in {".csv", ".xlsx"}:
                     profiles = await asyncio.to_thread(profile_tables, extracted)
         elif job.job_type == "public_enrichment":
@@ -157,14 +158,31 @@ async def process_one(engine, storage, policy=None, *, graph_store=None, setting
             await complete_job(db, job, {"revision": job.base_revision})
             return True
         if extracted:
+            values = []
+            preview_id = None
+            for ordinal, item in enumerate(extracted, 1):
+                kind = item.claim["kind"]
+                if kind != "ocr_text":
+                    preview_id = None
+                if item.preview:
+                    preview_id = uuid5(job.artifact_id, f"preview:{hashlib.sha256(item.preview).hexdigest()}")
+                    try:
+                        await storage.put(job.workspace_id, preview_id, item.preview)
+                    except FileExistsError:
+                        pass
+                    except OSError:
+                        await record_failure(db, job, "VISUAL_PREVIEW_WRITE_FAILED",
+                                             retry=job.attempt_count + 1 < job.max_attempts)
+                        return True
+                claim = {**item.claim, "preview_id": str(preview_id)} if preview_id else item.claim
+                values.append({"wid": job.workspace_id, "aid": job.artifact_id, "ordinal": ordinal,
+                               "locator": json.dumps(item.locator), "quote": item.quote,
+                               "claim": json.dumps(claim, default=str)})
             await db.execute(
                 text("""INSERT INTO evidence_references
                             (workspace_id, artifact_id, source_order, locator, extracted_quote, extracted_claim)
                         VALUES (:wid, :aid, :ordinal, CAST(:locator AS jsonb), :quote, CAST(:claim AS jsonb))"""),
-                [{"wid": job.workspace_id, "aid": job.artifact_id, "ordinal": ordinal,
-                  "locator": json.dumps(item.locator), "quote": item.quote,
-                  "claim": json.dumps(item.claim, default=str)}
-                 for ordinal, item in enumerate(extracted, 1)],
+                values,
             )
         await db.execute(
             text("""UPDATE evidence_artifacts SET processing_status = 'succeeded',
