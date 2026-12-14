@@ -202,6 +202,27 @@ function Initialize-Schema {
             & docker.exe @Compose @psql
         if ($LASTEXITCODE -ne 0) { throw 'The knowledge pipeline migration failed.' }
     }
+    $catalogStatus = "SELECT to_regclass('public.model_catalog') IS NOT NULL;" | & docker.exe @Compose @psql
+    if ($LASTEXITCODE -ne 0) { throw 'Could not check the model catalog schema.' }
+    if ($catalogStatus -ne 't') {
+        Get-Content -Raw -LiteralPath (Join-Path $Backend 'migrations/005_model_catalog.sql') |
+            & docker.exe @Compose @psql
+        if ($LASTEXITCODE -ne 0) { throw 'The model catalog migration failed.' }
+    }
+    $deletionStatus = "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'workspaces' AND column_name = 'deletion_pending');" | & docker.exe @Compose @psql
+    if ($LASTEXITCODE -ne 0) { throw 'Could not check the workspace deletion schema.' }
+    if ($deletionStatus -ne 't') {
+        Get-Content -Raw -LiteralPath (Join-Path $Backend 'migrations/006_workspace_deletion.sql') |
+            & docker.exe @Compose @psql
+        if ($LASTEXITCODE -ne 0) { throw 'The workspace deletion migration failed.' }
+    }
+    $sizingStatus = "SELECT to_regclass('public.accelerator_catalog') IS NOT NULL;" | & docker.exe @Compose @psql
+    if ($LASTEXITCODE -ne 0) { throw 'Could not check the sizing catalog schema.' }
+    if ($sizingStatus -ne 't') {
+        Get-Content -Raw -LiteralPath (Join-Path $Backend 'migrations/007_sizing_catalog.sql') |
+            & docker.exe @Compose @psql
+        if ($LASTEXITCODE -ne 0) { throw 'The sizing catalog migration failed.' }
+    }
 }
 
 function Start-Backend {
@@ -236,6 +257,7 @@ function Start-LiveStack {
             "POSTGRES_PASSWORD=$password",
             ('DATABASE_URL=postgresql+asyncpg://llm_architect:{0}@127.0.0.1:5432/llm_architect' -f $password),
             "JWT_SECRET=$(New-RandomHex 32)", 'COOKIE_SECURE=false',
+            'GRAPH_BACKEND=neo4j', "NEO4J_PASSWORD=$(New-RandomHex 24)",
             "ALLOWED_ORIGINS=$(Get-LocalOrigins $UiPort)", 'STORAGE_BACKEND=local', 'STORAGE_ROOT=./data/evidence'
         )
         Write-Host 'Created the local server .env with random credentials.'
@@ -336,7 +358,8 @@ function Test-LocalStack {
             try { Invoke-Native 'npm.cmd' @('run', 'build') } finally { Pop-Location }
             Start-Backend $testApi $logs
             Push-Location $Frontend
-            try { Invoke-Native 'npm.cmd' @('run', 'test:e2e') } finally { Pop-Location }
+            # A single evidence worker services the disposable browser stack.
+            try { Invoke-Native 'npm.cmd' @('run', 'test:e2e', '--', '--workers=1') } finally { Pop-Location }
         }
     } finally {
         try {

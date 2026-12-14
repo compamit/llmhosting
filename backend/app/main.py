@@ -12,6 +12,7 @@ from app.api.auth import ACCESS_COOKIE, REFRESH_COOKIE, router as auth_router
 from app.api.assessment import router as assessment_router
 from app.api.evidence import router as evidence_router
 from app.api.workspaces import router as graphql_router
+from app.assessment.catalog import router as catalog_router, sync_catalog
 from app.core.config import Settings
 from app.core.security import Unauthenticated, WorkspacePolicy
 from app.core.storage import create_storage
@@ -30,6 +31,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             app.state.graph_store = await create_graph_store(config, app.state.db)
             try:
+                if config.graph_backend == "neo4j":
+                    async with app.state.db.connect() as db:
+                        await sync_catalog(db, app.state.graph_store)
                 yield
             finally:
                 await app.state.graph_store.close()
@@ -74,6 +78,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth_router)
     app.include_router(evidence_router)
     app.include_router(assessment_router)
+    app.include_router(catalog_router)
     app.include_router(graphql_router, prefix="/graphql")
 
     @app.get("/healthz")

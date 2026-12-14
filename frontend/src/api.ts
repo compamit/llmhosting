@@ -1,4 +1,5 @@
 export interface Workspace {
+  deletionPending: boolean;
   id: string;
   name: string;
   desiredSolution: string;
@@ -30,6 +31,7 @@ export interface Artifact {
   mime_type: string;
   processing_status: string;
   job_id: string | null;
+  triage?: { classified_units: number; high_signal_units: number; table_blocks: number; cover_units_skipped?: number } | null;
 }
 
 export interface EvidenceReference {
@@ -88,7 +90,7 @@ export async function gql<T>(query: string, variables: Record<string, unknown> =
   return result.data;
 }
 
-export const workspaceFields = 'id name desiredSolution role latestVersionId';
+export const workspaceFields = 'id name desiredSolution role latestVersionId deletionPending';
 export const versionFields = 'id versionLabel parentVersionId currentStep dagState';
 export const artifactPath = (workspace: string) => `/api/v1/workspaces/${workspace}/artifacts`;
 export const describeError = (error: unknown) => error instanceof Error ? error.message : 'Request failed';

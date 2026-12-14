@@ -23,6 +23,7 @@ test('visual evidence shows OCR text, source highlights, and document context', 
   await page.getByLabel('Select evidence files').setInputFiles(cases.map(({ name }) => join(directory!, name)));
   await expect(page.getByText('Completed', { exact: true })).toHaveCount(4, { timeout: 90_000 });
   await page.getByRole('button', { name: 'Save and proceed to evidence review' }).click();
+  await page.getByText(/^Raw source snippets/).click();
   const inspector = page.locator('.review-panel').filter({ has: page.getByRole('heading', { name: 'Citation & snippet' }) });
   for (const fixture of cases) {
     await page.getByRole('button', { name: new RegExp(fixture.name.replace('.', '\\.')) }).click();

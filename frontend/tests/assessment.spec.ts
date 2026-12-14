@@ -35,7 +35,7 @@ test('keyboard intake, evidence review, and independent scenario fork', async ({
   await page.getByRole('button', { name: '2D Workflow DAG' }).press('Enter');
   const nodes = page.locator('.react-flow__node');
   await expect(nodes).toHaveCount(11);
-  await nodes.filter({ hasText: 'Solution Intake & Evidence' }).click();
+  await nodes.getByRole('button', { name: /Solution Intake & Evidence/ }).press('Enter');
   await page.getByRole('button', { name: 'Open Solution Intake & Evidence' }).press('Enter');
   await page.getByLabel('Select evidence files').setInputFiles({
     name: 'tickets.csv', mimeType: 'text/csv', buffer: Buffer.from('month,count\nJune,7\n'),
@@ -43,6 +43,7 @@ test('keyboard intake, evidence review, and independent scenario fork', async ({
   await expect(page.getByText('Completed', { exact: true })).toBeVisible({ timeout: 25_000 });
   await page.getByRole('button', { name: 'Save and proceed to evidence review' }).press('Enter');
   await expect(page.getByRole('heading', { name: '2. Evidence Review & Citation Inspector' })).toBeVisible();
+  await page.getByText(/^Raw source snippets/).click();
   const okfArchive = page.getByRole('link', { name: 'Download OKF bundle' });
   await expect(okfArchive).toBeVisible({ timeout: 25_000 });
   const okfDownload = page.waitForEvent('download');
@@ -55,6 +56,7 @@ test('keyboard intake, evidence review, and independent scenario fork', async ({
   await expect(page.getByRole('button', { name: 'Confirm provenance' })).toBeDisabled();
   await page.getByRole('button', { name: 'Fork scenario' }).click();
   await expect(page.getByLabel('Scenario version')).toContainText('v1.1');
+  await page.getByText(/^Raw source snippets/).click();
   await expect(page.getByText('June | 7', { exact: true }).first()).toBeVisible();
   await page.getByRole('button', { name: 'Override value' }).press('Enter');
   const dialog = page.getByRole('dialog');
@@ -64,6 +66,7 @@ test('keyboard intake, evidence review, and independent scenario fork', async ({
   await expect(dialog).toBeHidden();
   await expect(page.getByText('June, 8', { exact: true }).first()).toBeVisible();
   await page.getByLabel('Scenario version').selectOption({ label: 'v1.0' });
+  await page.getByText(/^Raw source snippets/).click();
   await expect(page.getByText('June | 7', { exact: true }).first()).toBeVisible();
   await expect(page.getByText('June, 8', { exact: true })).toHaveCount(0);
 
@@ -87,6 +90,8 @@ test('keyboard intake, evidence review, and independent scenario fork', async ({
   await page.getByRole('spinbutton', { name: 'Output USD per million tokens' }).fill('4');
   await page.getByRole('button', { name: 'Calculate and save scenario' }).press('Enter');
   await expect(page.getByRole('heading', { name: 'Sizing and bill of materials' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Compare deployment tracks' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Private inference + regional API' })).toBeVisible();
   await page.getByRole('button', { name: 'Isometric topology' }).press('Enter');
   await expect(page.getByRole('button', { name: 'Isometric topology' })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('heading', { name: '3D cluster topology' })).toBeVisible();
@@ -103,7 +108,7 @@ test('keyboard intake, evidence review, and independent scenario fork', async ({
   await page.locator('[aria-label="Workspace view"]').getByRole('button', { name: 'Scenario Diff' }).press('Enter');
   await expect(page.getByRole('grid', { name: 'Scenario comparison matrix' })).toBeVisible();
   await expect(page.getByRole('img', { name: '12-month cumulative cost chart' })).toBeVisible();
-  await page.getByLabel('Compare with scenario').selectOption({ label: 'v1.1' });
+  await page.getByLabel('Compare with scenario', { exact: true }).selectOption({ label: 'v1.1' });
   await expect(page.getByText('Save an assessment in v1.1 to compare it.')).toBeVisible();
   await page.getByLabel('Scenario version').selectOption({ label: 'v1.1' });
   await page.getByRole('button', { name: '6. Pipeline & Infra Sizing' }).press('Enter');
@@ -112,7 +117,7 @@ test('keyboard intake, evidence review, and independent scenario fork', async ({
   await page.getByRole('button', { name: 'Calculate and save scenario' }).press('Enter');
   await expect(page.getByRole('heading', { name: 'Sizing and bill of materials' })).toBeVisible();
   await page.getByRole('group', { name: 'Workspace view' }).getByRole('button', { name: 'Scenario Diff' }).press('Enter');
-  await page.getByLabel('Compare with scenario').selectOption({ label: 'v1.0' });
+  await page.getByLabel('Compare with scenario', { exact: true }).selectOption({ label: 'v1.0' });
   const grid = page.getByRole('grid', { name: 'Scenario comparison matrix' });
   await expect(grid.getByRole('columnheader', { name: 'v1.0' })).toBeVisible();
   await expect(grid.getByRole('row', { name: /Monthly TCO/ }).getByRole('gridcell').nth(3)).toContainText(/\$/);

@@ -213,7 +213,90 @@ async def collect_proposal(db, workspace_id, state, version_id):
     """), {"wid": workspace_id, "ver": version_id})
     if graph:
         await add_workbook_drivers(db, workspace_id, version_id, proposal, graph)
+        await add_scope_guidance(db, workspace_id, version_id, proposal, graph)
+        proposal["observed_workloads"] = await observed_workloads(db, workspace_id, version_id, graph)
     return proposal
+
+
+async def observed_workloads(db, workspace_id, version_id, graph):
+    windows = {"hour": (3_600, "one hour"), "day": (86_400, "24 elapsed hours"),
+               "week": (604_800, "seven calendar days"), "month": (2_592_000, "30 calendar days")}
+    grouped = defaultdict(list)
+    nodes = [node for node in graph["nodes"] if node["attributes"].get("path", "").startswith("demand.")
+             or node["attributes"].get("path") == "expected.monthly_ticket_volume"]
+    concept = {node["id"]: node for node in graph["nodes"]}
+    assignments = defaultdict(list)
+    bases = defaultdict(set)
+    for edge in graph["edges"]:
+        if edge["kind"] in {"HAS_OBSERVATION", "SUGGESTED_OBSERVATION"}:
+            for ref in edge["source_ref_ids"]:
+                assignments[edge["target"], ref].append(edge["source"])
+        elif edge["kind"] == "USES_TIME_BASIS":
+            for ref in edge["source_ref_ids"]:
+                bases[edge["source"], ref].add(edge["target"])
+    refs = {ref for node in nodes for ref in node["source_ref_ids"]}
+    refs.update(ref for ids in bases.values() for identifier in ids for ref in concept[identifier]["source_ref_ids"])
+    citations = await artifact_citations(db, workspace_id, version_id,
+                                        refs)
+    for node in nodes:
+        attrs = node["attributes"]
+        for ref in node["source_ref_ids"]:
+            if source := citations.get(ref):
+                locator = source["locator"]
+                scope = locator.get("sheet") or (f"Page {locator.get('page', '')} table {locator['table']}" if "table" in locator else "")
+                key = (node["id"], ref)
+                for workload_id in assignments.get(key, [""]):
+                    for basis_id in sorted(bases.get(key, {""})):
+                        grouped[attrs["unit"], source["artifact_id"], scope, workload_id, basis_id].append((attrs, source))
+    options = []
+    for (unit, artifact_id, scope, workload_id, basis_id), items in sorted(grouped.items())[:30]:
+        _, period = unit.split("/", 1)
+        if period not in windows:
+            continue
+        window, window_basis = windows[period]
+        time_node = concept.get(basis_id)
+        if time_node:
+            if time_node["attributes"]["basis"] == "conflicting":
+                continue
+            window, window_basis = time_node["attributes"]["seconds"], time_node["title"]
+        window_sources = [citations[ref] for ref in (time_node or {}).get("source_ref_ids", []) if ref in citations]
+        low = min(attrs["range_low"] for attrs, _ in items)
+        high = max(attrs["range_high"] for attrs, _ in items)
+        if high <= 0:
+            continue
+        # Demand cases use a positive count. Leave zero-volume observations in
+        # the evidence graph and require a separate inactive scenario for them.
+        if low <= 0:
+            continue
+        sources = {}
+        for attrs, source in sorted(items, key=lambda item: min(abs(item[0]["range_low"] - low),
+                                                                abs(item[0]["range_high"] - high))):
+            locator = source["locator"]
+            if cells := attrs.get("cells"):
+                locator = {**locator, "cell": ", ".join(cells)}
+            sources.setdefault(source["reference_id"], {**source, "locator": locator})
+        evidence = list(sources.values())[:8]
+        bundle_id = hashlib.sha256(json.dumps([unit, artifact_id, scope, workload_id, basis_id, low, high,
+                                               list(sources)], sort_keys=True).encode()).hexdigest()
+        fields = []
+        for scenario, amount in zip(SCENARIOS, (low, (low + high) / 2, high), strict=True):
+            for field, label, units, value in (
+                ("observed_work_units", "Observed business volume", unit, amount),
+                ("interval_seconds", "Observation window", "seconds", window),
+            ):
+                path = f"{scenario}.{field}"
+                identifier = hashlib.sha256(f"{bundle_id}:{path}:{value}".encode()).hexdigest()
+                fields.append({"path": path, "label": label, "units": units, "options": [
+                    {"id": identifier, "path": path, "value": value,
+                     "sources": (window_sources or evidence) if field == "interval_seconds" else evidence,
+                     "basis": window_basis if field == "interval_seconds" else "Reported business volume",
+                     "workload_id": workload_id or None, "workload": concept.get(workload_id, {}).get("title"),
+                     "time_basis_id": basis_id or None, "status": "inferred"},
+                ]})
+        options.append({"id": bundle_id, "unit": unit, "low": low, "high": high, "window_basis": window_basis,
+                        "file_name": evidence[0]["file_name"], "scope": scope,
+                        "workload": concept.get(workload_id, {}).get("title"), "fields": fields})
+    return options
 
 
 def workbook_driver_candidates(graph):
@@ -247,21 +330,52 @@ def workbook_driver_candidates(graph):
             yield fields, sorted(source_ids[key])[:8], sorted(scope_refs)[:4]
 
 
-async def add_workbook_drivers(db, workspace_id, version_id, proposal, graph):
-    candidates = list(workbook_driver_candidates(graph))
-    references = {UUID(ref) for _, primary, context in candidates for ref in [*primary, *context]}
+async def artifact_citations(db, workspace_id, version_id, references):
     if not references:
-        return
+        return {}
     rows = (await db.execute(text("""
         SELECT r.id, r.artifact_id, a.file_name, r.locator, r.extracted_quote
         FROM evidence_references r JOIN evidence_artifacts a
           ON a.workspace_id = r.workspace_id AND a.id = r.artifact_id
         JOIN version_evidence v ON v.workspace_id = r.workspace_id AND v.artifact_id = r.artifact_id
         WHERE v.workspace_id = :wid AND v.version_id = :ver AND r.id = ANY(CAST(:ids AS uuid[]))
-    """), {"wid": workspace_id, "ver": version_id, "ids": list(references)})).mappings()
-    sources = {str(row["id"]): {"kind": "artifact", "file_name": row["file_name"], "locator": row["locator"],
+    """), {"wid": workspace_id, "ver": version_id, "ids": [UUID(ref) for ref in references]})).mappings()
+    return {str(row["id"]): {"kind": "artifact", "file_name": row["file_name"], "locator": row["locator"],
                               "status": "extracted", "reference_id": str(row["id"]), "artifact_id": str(row["artifact_id"]),
                               "excerpt": (row["extracted_quote"] or "")[:500]} for row in rows}
+
+
+async def add_scope_guidance(db, workspace_id, version_id, proposal, graph):
+    scopes = {node["attributes"]["scope"]: node["source_ref_ids"] for node in graph["nodes"]
+              if node["kind"] == "ServiceEngagement" and node.get("attributes", {}).get("scope")}
+    operating = {key for key in scopes if key in {"app_support", "infra_support", "customer_copilot"}}
+    if not operating:
+        return
+    references = {ref for key in operating for ref in scopes[key]}
+    citations = await artifact_citations(db, workspace_id, version_id, references)
+    sources = [citations[key] for key in sorted(citations)[:4]]
+    if not sources:
+        return
+    existing = {field["path"] for field in proposal["fields"]}
+    for alias, value, rationale in (
+        ("calls per turn", 1, "Start with one model call for each simple support request. Measure extra calls from tools and retries."),
+        ("retrieval tokens", 1200, "Start with about 1,200 tokens of retrieved support material and measure real search results."),
+        ("user input tokens", 256, "Use 256 input tokens as a starting point for short support requests. Replace with measured prompts."),
+    ):
+        definition = METRICS[alias]
+        path = f"expected.{definition.field}"
+        if path in existing:
+            continue
+        identifier = hashlib.sha256(json.dumps([path, value, sources], sort_keys=True).encode()).hexdigest()
+        proposal["fields"].append({"path": path, "label": definition.label, "units": definition.units,
+                                   "reason": rationale, "options": [{"id": identifier, "path": path, "value": value,
+                                   "sources": sources, "status": "inferred_planning_default"}]})
+
+
+async def add_workbook_drivers(db, workspace_id, version_id, proposal, graph):
+    candidates = list(workbook_driver_candidates(graph))
+    references = {ref for _, primary, context in candidates for ref in [*primary, *context]}
+    sources = await artifact_citations(db, workspace_id, version_id, references)
     explicit_paths = {item["path"] for item in proposal["fields"]}
     explicit_users = {option["value"] for field in proposal["fields"] if field["path"] == "expected.active_users"
                       for option in field["options"]}

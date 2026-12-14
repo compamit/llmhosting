@@ -12,7 +12,7 @@ from app.core.config import Settings
 from app.core.security import Forbidden, Role, WorkspaceNotFound, WorkspacePolicy
 from app.core.storage import create_storage
 from app.evidence.crawler import crawl_site
-from app.evidence.extract import extract, profile_tables
+from app.evidence.extract import extract, profile_tables, structural_scope
 from app.evidence.graph_store import create_graph_store
 from app.evidence.jobs import record_event
 from app.evidence.knowledge import advance_evidence, prepare_synthesis, project_graph, publish_synthesis
@@ -25,7 +25,9 @@ async def take_job(engine, *, knowledge):
                    j.max_attempts, j.job_type, j.base_revision, a.file_name, a.sha256_checksum, a.source_url
             FROM job_runs j LEFT JOIN evidence_artifacts a
                 ON a.workspace_id = j.workspace_id AND a.id = j.artifact_id
-            WHERE ((j.job_type = 'artifact_extraction' AND a.id IS NOT NULL)
+            JOIN workspaces w ON w.id = j.workspace_id
+            WHERE NOT w.deletion_pending
+              AND ((j.job_type = 'artifact_extraction' AND a.id IS NOT NULL)
                    OR (:knowledge AND (j.job_type IN ('okf_synthesis', 'graph_projection')
                        OR (j.job_type = 'public_enrichment' AND a.source_url IS NOT NULL))))
               AND (j.status IN ('queued', 'retrying')
@@ -90,13 +92,12 @@ async def process_one(engine, storage, policy=None, *, graph_store=None, setting
             else:
                 suffix = PurePath(job.file_name).suffix.lower()
                 extracted = await asyncio.to_thread(extract, suffix, data, settings)
-                if suffix in {".csv", ".xlsx"}:
-                    profiles = await asyncio.to_thread(profile_tables, extracted)
+                profiles = await asyncio.to_thread(profile_tables, extracted)
         elif job.job_type == "public_enrichment":
             async with asyncio.timeout(150):
                 extracted = await crawl_site(job.source_url)
         elif job.job_type == "okf_synthesis":
-            async with asyncio.timeout(180):
+            async with asyncio.timeout(240):
                 prepared = await prepare_synthesis(engine, job, settings)
     except (Forbidden, WorkspaceNotFound):
         error = "WORKSPACE_ACCESS_REVOKED"
@@ -108,6 +109,11 @@ async def process_one(engine, storage, policy=None, *, graph_store=None, setting
         error = "EXTRACTION_FAILED"
 
     async with engine.begin() as db:
+        workspace = await db.scalar(text("""
+            SELECT id FROM workspaces WHERE id = :id AND NOT deletion_pending FOR UPDATE
+        """), {"id": job.workspace_id})
+        if workspace is None:
+            return True
         owner = await db.scalar(
             text("""SELECT id FROM job_runs WHERE id = :job AND status = 'running'
                       AND attempt_count = :attempt AND lease_until > now() FOR UPDATE"""),
@@ -116,7 +122,6 @@ async def process_one(engine, storage, policy=None, *, graph_store=None, setting
         if owner is None:
             return True
         if job.version_id is not None:
-            await db.execute(text("SELECT id FROM workspaces WHERE id = :id FOR UPDATE"), {"id": job.workspace_id})
             version = (await db.execute(text("""
                 SELECT v.evidence_revision, v.dag_state, EXISTS
                   (SELECT 1 FROM approval_events a WHERE a.version_id = v.id) AS approved
@@ -191,7 +196,12 @@ async def process_one(engine, storage, policy=None, *, graph_store=None, setting
         )
         if version is not None and not version.approved:
             await advance_evidence(db, job.workspace_id, job.version_id, job.created_by)
-        await complete_job(db, job, {"reference_count": len(extracted)})
+        units = {structural_scope(item.locator): item.claim["triage"] for item in extracted if "triage" in item.claim}
+        await complete_job(db, job, {"reference_count": len(extracted), "triage": {
+            "classified_units": len(units), "table_blocks": len(profiles),
+            "high_signal_units": sum(value not in {"COVER_OR_TOC", "LEGAL_BOILERPLATE"} for value in units.values()),
+            "cover_units_skipped": sum(value == "COVER_OR_TOC" for value in units.values()),
+        }})
     return True
 
 

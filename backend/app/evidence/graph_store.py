@@ -65,6 +65,8 @@ class CitedContext(BaseModel):
 
 
 class GraphStoreProvider(Protocol):
+    async def remove_workspace(self, workspace_id: UUID) -> None: ...
+    async def sync_public_catalog(self, entries: list[dict]) -> None: ...
     async def healthy(self) -> bool: ...
     async def upsert_okf_bundle(self, workspace_id: UUID, version_id: UUID, okf_bundle: EnterpriseSizingGraph) -> bool: ...
     async def get_sizing_subgraph(self, workspace_id: UUID, version_id: UUID) -> EnterpriseSizingGraph | None: ...
@@ -88,6 +90,12 @@ def cosine(first: list[float] | None, second: list[float] | None) -> float:
 
 
 class GraphQueries:
+    async def remove_workspace(self, workspace_id: UUID) -> None:
+        # PostgreSQL graph rows are removed with the assessment versions.
+        return None
+
+    async def sync_public_catalog(self, entries: list[dict]) -> None:
+        pass
     async def healthy(self) -> bool:
         return True
     async def get_sizing_subgraph(self, workspace_id: UUID, version_id: UUID) -> EnterpriseSizingGraph | None:
@@ -182,6 +190,13 @@ class PostgresGraphStore(GraphQueries):
 
 
 class Neo4jGraphStore(GraphQueries):
+    async def remove_workspace(self, workspace_id: UUID) -> None:
+        await self.driver.execute_query("""
+            MATCH (n {workspace_id:$ws})
+            WHERE n:OKFSnapshot OR n:OKFConcept
+            DETACH DELETE n
+        """, ws=str(workspace_id), database_=self.database)
+
     def __init__(self, settings: Settings, engine: AsyncEngine):
         from neo4j import AsyncGraphDatabase
 
@@ -219,6 +234,17 @@ class Neo4jGraphStore(GraphQueries):
         except (DriverError, Neo4jError, OSError, TimeoutError):
             return False
         return True
+
+    async def sync_public_catalog(self, entries: list[dict]) -> None:
+        await self.driver.execute_query("""
+            CREATE CONSTRAINT public_model_sku IF NOT EXISTS FOR (n:PublicModelSKU) REQUIRE n.sku IS UNIQUE
+        """, database_=self.database)
+        await self.driver.execute_query("""
+            UNWIND $catalog AS item
+            MERGE (n:PublicModelSKU {sku:item.sku})
+            SET n.model_id = item.model, n.mode = item.mode, n.payload = item.payload
+        """, catalog=[{"sku": item["sku"], "model": item["model_id"], "mode": item["deployment_mode"],
+                      "payload": json.dumps(item, default=str)} for item in entries], database_=self.database)
 
     async def upsert_okf_bundle(self, workspace_id: UUID, version_id: UUID, okf_bundle: EnterpriseSizingGraph) -> bool:
         if not await self.scope_exists(workspace_id, version_id):

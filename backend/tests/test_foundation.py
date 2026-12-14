@@ -38,6 +38,19 @@ def test_argon2_and_jwt_kind_and_expiry():
         read_token(config, expired, "access")
 
 
+def test_azure_deployment_configures_both_evidence_pipelines(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "azure_openai")
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com/")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "fixture-key")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-4.1-fixture")
+    monkeypatch.setenv("KNOWLEDGE_LLM_ENABLED", "true")
+    monkeypatch.setenv("VISION_ENABLED", "true")
+    config = settings()
+    assert config.knowledge_llm_model == config.vision_model == "gpt-4.1-fixture"
+    assert config.knowledge_llm_base_url == config.vision_base_url == "https://example.openai.azure.com/openai/v1"
+    assert config.knowledge_llm_auth == config.vision_auth == "api-key"
+
+
 @pytest.mark.asyncio
 async def test_storage_workspace_namespace_and_no_overwrite(tmp_path):
     storage = LocalDiskStorage(tmp_path)

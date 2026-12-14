@@ -1,1 +1,1 @@
-EXTENSIONS = {".pdf", ".docx", ".xlsx", ".csv", ".md", ".txt", ".png", ".jpg", ".jpeg"}
+EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".md", ".txt", ".png", ".jpg", ".jpeg"}

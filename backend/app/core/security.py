@@ -32,13 +32,16 @@ class Role(IntEnum):
 
 class WorkspacePolicy:
     async def require(
-        self, db: AsyncConnection, user_id: UUID, workspace_id: UUID, minimum: Role
+        self, db: AsyncConnection, user_id: UUID, workspace_id: UUID, minimum: Role,
+        *, include_deleting: bool = False,
     ) -> Role:
         result = await db.execute(
             text("""SELECT m.role FROM workspace_members m
                     JOIN users u ON u.id = m.user_id AND u.is_active
-                    WHERE m.workspace_id = :workspace AND m.user_id = :user_id"""),
-            {"workspace": workspace_id, "user_id": user_id},
+                    JOIN workspaces w ON w.id = m.workspace_id
+                    WHERE m.workspace_id = :workspace AND m.user_id = :user_id
+                      AND (NOT w.deletion_pending OR :include_deleting)"""),
+            {"workspace": workspace_id, "user_id": user_id, "include_deleting": include_deleting},
         )
         role_name = result.scalar_one_or_none()
         if role_name is None:

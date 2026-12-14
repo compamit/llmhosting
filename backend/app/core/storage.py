@@ -1,4 +1,5 @@
 from pathlib import Path
+from shutil import rmtree
 from typing import Protocol
 from uuid import UUID
 
@@ -11,6 +12,7 @@ class StorageProvider(Protocol):
     async def put(self, workspace_id: UUID, artifact_id: UUID, data: bytes) -> None: ...
     async def read(self, workspace_id: UUID, artifact_id: UUID) -> bytes: ...
     async def remove(self, workspace_id: UUID, artifact_id: UUID) -> None: ...
+    async def remove_workspace(self, workspace_id: UUID) -> None: ...
 
 
 class LocalDiskStorage:
@@ -38,6 +40,16 @@ class LocalDiskStorage:
 
     async def remove(self, workspace_id: UUID, artifact_id: UUID) -> None:
         await run_in_threadpool(self._path(workspace_id, artifact_id).unlink, missing_ok=True)
+
+    async def remove_workspace(self, workspace_id: UUID) -> None:
+        path = self.root / str(workspace_id)
+        if path.resolve() != path:
+            raise ValueError("Workspace path is redirected")
+        try:
+            await run_in_threadpool(rmtree, path)
+        except FileNotFoundError:
+            if path.exists():
+                raise
 
 
 def create_storage(settings: Settings) -> StorageProvider:

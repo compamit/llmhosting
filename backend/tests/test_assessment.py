@@ -106,8 +106,52 @@ def test_windows_calls_context_and_cost_ranges():
     assert gpu["sizing"]["gpus_per_replica"] == 1
     assert gpu["cases"][-1]["infrastructure"]["planned_host_vcpu"] == 4
     assert gpu["cases"][1]["monthly_usd"] == 4430
+    reserved = price_for(inputs("self_hosted"), NOW + timedelta(days=1)).model_copy(
+        update={"one_year_reservation_usd_per_vm": 2400, "gpus_per_billing_unit": 2},
+    )
+    assert calculate(inputs("self_hosted"), reserved)["cases"][1]["monthly_usd"] == 650
     with pytest.raises(ValueError, match="context"):
         calculate(config.model_copy(update={"model_context": 1200}))
+
+
+def test_observed_units_and_architecture_drive_capacity():
+    config = inputs("self_hosted")
+    config = config.model_copy(update={"attention_layers": 28, "kv_heads": 4, "head_dimension": 128,
+                                       "sequence_slots_per_replica": 2,
+                                       "cases": [case.model_copy(update={"observed_work_units": (2 ** i) * 400})
+                                                 for i, case in enumerate(config.cases)]})
+    result = calculate(config)
+    expected = result["cases"][1]
+    assert expected["turns_per_second"] == 800 / config.cases[1].interval_seconds
+    active = expected["infrastructure"]["active_replicas"]
+    assert active * 2 >= expected["burst_in_flight"]
+    from math import ceil
+    kv = ceil(expected["burst_in_flight"] / active) * expected["context_tokens"] * 2 * 28 * 4 * 128 * 2
+    assert expected["infrastructure"]["kv_cache_gib"] == pytest.approx(kv / 1024**3, abs=.001)
+
+
+@pytest.mark.asyncio
+async def test_azure_retail_reservation_retains_full_commitment(monkeypatch):
+    import httpx
+    from app.assessment.pricing import AzurePriceRequest, fetch_azure_price
+
+    meter = str(uuid4())
+    client = httpx.AsyncClient
+
+    def retail(request):
+        assert "priceType eq 'Reservation'" in request.url.params["$filter"]
+        entry = {"meterId": meter, "armSkuName": "Standard_NC40ads_H100_v5", "armRegionName": "eastus",
+                 "currencyCode": "USD", "type": "Reservation", "unitOfMeasure": "1 Hour",
+                 "tierMinimumUnits": 0, "retailPrice": 8760}
+        return httpx.Response(200, json={"Items": [{**entry, "reservationTerm": "1 Year"},
+                                                 {**entry, "reservationTerm": "3 Years"}], "NextPageLink": None})
+
+    monkeypatch.setattr("app.assessment.pricing.httpx.AsyncClient",
+                        lambda **options: client(transport=httpx.MockTransport(retail), **options))
+    price = await fetch_azure_price(AzurePriceRequest(sku="Standard_NC40ads_H100_v5", region="eastus",
+                                 meter_id=meter, gpus_per_vm=2, pricing_term="one_year_reservation"))
+    assert price.one_year_reservation_usd_per_vm == 8760
+    assert price.gpu_usd_per_hour == .5
 
 
 def test_independent_production_gate_failures():
@@ -149,8 +193,16 @@ def test_saved_assessment_preliminary_export_and_immutable_approval():
         assert client.post(f"{version}/assessment", json={**payload, "selected_proposals": ["fabricated"]}).status_code == 409
         saved = client.post(f"{version}/assessment", json=payload)
         assert saved.status_code == 200, saved.text
+        lineage = client.get(f"{version}/cost-lineage").json()
+        assert lineage["cases"][1]["evidence"][0]["sources"][0]["file_name"] == "Solution brief"
+        assert lineage["cost"]["price_basis"] == "Scenario planning rates"
         result = saved.json()["plan"]["result"]
         assert saved.json()["plan"]["workload_evidence"]["expected.active_users"]["status"] == "accepted"
+        comparison = client.get(f"{version}/deployment-comparison")
+        assert comparison.status_code == 200, comparison.text
+        options = {item["id"]: item for item in comparison.json()["options"]}
+        assert options["regional"]["gpus"] == 0 and options["sovereign"]["gpus"] > 0
+        assert [leg["fraction"] for leg in options["hybrid"]["legs"]] == pytest.approx([.8, .2])
         assert client.post(f"{version}/assessment", json=payload).status_code == 409
         preliminary = client.get(f"{version}/export").text
         assert "Preliminary" in preliminary and "Solution brief" in preliminary
@@ -197,6 +249,8 @@ def test_saved_assessment_preliminary_export_and_immutable_approval():
         assert not blocked_price.json()["detail"]["gates"]["current_price"]
         approval = client.post(f"{version}/approval", json=final_payload)
         assert approval.status_code == 201, approval.text
+        lineage = client.get(f"{version}/cost-lineage").json()
+        assert lineage["cost"]["price"]["id"] == price.json()["id"]
         assert client.post(f"{version}/approval", json=final_payload).status_code == 409
         assert client.post(f"{version}/assessment", json={**payload, "expected_revision": 1}).status_code == 409
         assert "Enterprise AI Ops" in client.get(f"{version}/export").text
@@ -208,7 +262,18 @@ def test_saved_assessment_preliminary_export_and_immutable_approval():
                     async with engine.begin() as db:
                         await db.execute(text("UPDATE approval_events SET notes = 'changed' WHERE id = :id"),
                                          {"id": approval.json()["id"]})
+                with pytest.raises(DBAPIError, match="append-only"):
+                    async with engine.begin() as db:
+                        await db.execute(text("DELETE FROM approval_events WHERE id = :id"),
+                                         {"id": approval.json()["id"]})
             finally:
                 await engine.dispose()
 
         asyncio.run(confirm_append_only())
+        workspace_id = root.rsplit("/", 1)[-1]
+        deleted = client.post("/graphql", json={
+            "query": "mutation($id: UUID!) { deleteWorkspace(workspaceId:$id) }",
+            "variables": {"id": workspace_id},
+        }).json()
+        assert deleted == {"data": {"deleteWorkspace": True}}, deleted
+        assert client.get(f"{version}/export").status_code == 404

@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 from enum import Enum
 import json
 import re
@@ -39,9 +40,11 @@ class WorkspaceContext(BaseContext):
                 raise GraphQLError("Authentication required", extensions={"code": "UNAUTHENTICATED"}) from None
             yield db, user_id
 
-    async def role(self, db, user_id: UUID, workspace_id: UUID, minimum: Role) -> Role:
+    async def role(self, db, user_id: UUID, workspace_id: UUID, minimum: Role,
+                   *, include_deleting: bool = False) -> Role:
         try:
-            return await self.state.policy.require(db, user_id, workspace_id, minimum)
+            return await self.state.policy.require(db, user_id, workspace_id, minimum,
+                                                   include_deleting=include_deleting)
         except WorkspaceNotFound:
             raise GraphQLError("Workspace not found", extensions={"code": "NOT_FOUND"}) from None
         except Forbidden:
@@ -60,6 +63,7 @@ class Workspace:
     name_is_auto_generated: bool
     role: str
     latest_version_id: UUID | None
+    deletion_pending: bool = False
 
 
 @strawberry.type
@@ -80,6 +84,7 @@ class CreateWorkspaceInput:
     website_url: str | None = None
     industry: str | None = None
     sub_industry: str | None = None
+    target_region: str | None = None
 
 
 @strawberry.enum
@@ -89,11 +94,11 @@ class MemberRole(str, Enum):
     admin = "admin"
 
 
-def workspace_view(row, role: str, latest_version_id: UUID | None) -> Workspace:
+def workspace_view(row, role: str, latest_version_id: UUID | None, *, deletion_pending: bool = False) -> Workspace:
     return Workspace(
         id=row.id, name=row.name, desired_solution=row.desired_solution,
         name_is_auto_generated=row.name_is_auto_generated, role=role,
-        latest_version_id=latest_version_id,
+        latest_version_id=latest_version_id, deletion_pending=deletion_pending,
     )
 
 
@@ -147,14 +152,16 @@ class Query:
         ctx = info.context
         async with ctx.authorized_db() as (db, user_id):
             result = await db.execute(
-                text("""SELECT w.id, w.name, w.desired_solution, w.name_is_auto_generated, m.role,
+                text("""SELECT w.id, w.name, w.desired_solution, w.name_is_auto_generated, m.role, w.deletion_pending,
                            (SELECT v.id FROM assessment_versions v WHERE v.workspace_id = w.id
                             ORDER BY v.created_at DESC, v.id DESC LIMIT 1) AS latest_version_id
                         FROM workspaces w JOIN workspace_members m ON m.workspace_id = w.id
-                        WHERE m.user_id = :uid ORDER BY w.updated_at DESC, w.id"""),
+                        WHERE m.user_id = :uid AND (NOT w.deletion_pending OR m.role = 'admin')
+                        ORDER BY w.updated_at DESC, w.id"""),
                 {"uid": user_id},
             )
-            return [workspace_view(row, row.role, row.latest_version_id) for row in result]
+            return [workspace_view(row, row.role, row.latest_version_id, deletion_pending=row.deletion_pending)
+                    for row in result]
 
     @strawberry.field
     async def workspace(self, info: strawberry.Info[WorkspaceContext, None], id: UUID) -> Workspace:
@@ -184,7 +191,8 @@ class Query:
                                v.parent_version_id
                         FROM assessment_versions v
                         JOIN workspace_members m ON m.workspace_id = v.workspace_id
-                        WHERE v.id = :id AND m.user_id = :uid"""),
+                        JOIN workspaces w ON w.id = v.workspace_id
+                        WHERE v.id = :id AND m.user_id = :uid AND NOT w.deletion_pending"""),
                 {"id": id, "uid": user_id},
             )
             row = result.one_or_none()
@@ -208,6 +216,30 @@ class Query:
 
 @strawberry.type
 class Mutation:
+    @strawberry.mutation
+    async def delete_workspace(self, info: strawberry.Info[WorkspaceContext, None], workspace_id: UUID) -> bool:
+        ctx = info.context
+        params = {"id": workspace_id}
+        # Close the workspace to writers before cleanup so a failed purge can
+        # be retried without workers recreating artifacts or graph nodes.
+        async with ctx.authorized_db(write=True) as (db, user_id):
+            await ctx.role(db, user_id, workspace_id, Role.admin, include_deleting=True)
+            await db.execute(text("SELECT id FROM workspaces WHERE id = :id FOR UPDATE"), params)
+            await ctx.role(db, user_id, workspace_id, Role.admin, include_deleting=True)
+            await db.execute(text("UPDATE workspaces SET deletion_pending = true WHERE id = :id"), params)
+        async with ctx.authorized_db(write=True) as (db, user_id):
+            await db.execute(text("SELECT id FROM workspaces WHERE id = :id FOR UPDATE"), params)
+            await ctx.role(db, user_id, workspace_id, Role.admin, include_deleting=True)
+            await db.execute(text("DELETE FROM workspaces WHERE id = :id"), params)
+            try:
+                async with asyncio.timeout(45):
+                    await ctx.state.graph_store.remove_workspace(workspace_id)
+                await ctx.state.storage.remove_workspace(workspace_id)
+            except Exception:
+                raise GraphQLError("Workspace cleanup could not finish. Retry deletion from Workspaces.",
+                                   extensions={"code": "WORKSPACE_CLEANUP_FAILED"}) from None
+        return True
+
     @strawberry.mutation
     async def rename_workspace(self, info: strawberry.Info[WorkspaceContext, None],
                                workspace_id: UUID, name: str) -> str:
@@ -371,9 +403,10 @@ class Mutation:
         website = (input.website_url or "").strip() or None
         industry = (input.industry or "").strip() or None
         sub_industry = (input.sub_industry or "").strip() or None
+        target_region = (input.target_region or "").strip() or None
         if not 1 <= len(solution) <= 20000 or len(supplied_name) > 150 or len(org_name or "") > 150:
             raise GraphQLError("Invalid workspace input", extensions={"code": "BAD_USER_INPUT"})
-        if max(len(industry or ""), len(sub_industry or "")) > 100:
+        if max(len(industry or ""), len(sub_industry or ""), len(target_region or "")) > 100:
             raise GraphQLError("Industry fields exceed 100 characters", extensions={"code": "BAD_USER_INPUT"})
         if len(website or "") > 2048:
             raise GraphQLError("Website URL exceeds 2048 characters", extensions={"code": "BAD_USER_INPUT"})
@@ -410,12 +443,13 @@ class Mutation:
                         RETURNING id"""),
                 {**params, "solution": solution, "context": json.dumps({
                     key: value for key, value in {"organization_name": org_name, "website_url": website,
-                                                   "industry": industry, "sub_industry": sub_industry}.items() if value
+                                                   "industry": industry, "sub_industry": sub_industry,
+                                                   "target_region": target_region}.items() if value
                 })},
             )
             if website:
                 await queue_public_evidence(db, row.id, version_id, user_id, website)
-            elif org_name or industry or sub_industry:
+            elif org_name or industry or sub_industry or target_region:
                 await advance_evidence(db, row.id, version_id, user_id)
         return workspace_view(row, "admin", version_id)
 

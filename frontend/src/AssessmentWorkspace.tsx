@@ -8,26 +8,34 @@ import type { GraphRecommendation } from './WorkloadEvidence';
 import type { Version, Workspace } from './api';
 import { currency, formatNumber, gateNames, labels, startingInputs } from './assessmentModel';
 import type { Assessment, Benchmark, DemandCase, Mode, PlanInputs, Price, Readiness, Result } from './assessmentModel';
+import { ModelCatalogPicker } from './components/ModelCatalogPicker';
+import { FieldInfoPopover } from './components/FieldInfoPopover';
+import { DeploymentComparison } from './components/DeploymentComparison';
+import { CitationList } from './components/LineageDetails';
 
 const Cluster3DView = lazy(() => import('./components/Cluster3DView'));
 const ScenarioDiffView = lazy(() => import('./components/ScenarioDiffView'));
 
 type NumericOptions = { min?: number; max?: number; step?: number | string };
+type Accelerator = { id: string; memory_gib: number; source_url: string };
 
-function Numeric({ label, value, onChange, min = 0, max, step = 'any' }: NumericOptions & {
+function Numeric({ label, value, onChange, min = 0, max, step = 'any', infoKey = label, typical }: NumericOptions & {
   label: string; value: number | null; onChange: (value: number | null) => void;
+  infoKey?: string; typical?: number;
 }) {
-  return <TextField size="small" type="number" label={label} value={value ?? ''}
+  return <div className="field-with-info"><TextField size="small" type="number" label={label} value={value ?? ''}
     onChange={(event) => onChange(event.target.value === '' ? null : Number(event.target.value))}
-    slotProps={{ htmlInput: { min, max, step } }} />;
+    slotProps={{ htmlInput: { min, max, step } }} />
+    <FieldInfoPopover fieldKey={infoKey} label={label} onApplyDefault={typical === undefined ? undefined : () => onChange(typical)} />
+  </div>;
 }
 
 function Selection({ label, value, onChange, children }: {
   label: string; value: string; onChange: (value: string) => void; children: ReactNode;
 }) {
-  return <label className="assessment-select"><span>{label}</span>
-    <select value={value} onChange={(event) => onChange(event.target.value)}>{children}</select>
-  </label>;
+  return <div className="field-with-info"><label className="assessment-select"><span>{label}</span>
+    <select aria-label={label} value={value} onChange={(event) => onChange(event.target.value)}>{children}</select>
+  </label><FieldInfoPopover fieldKey={label} label={label} /></div>;
 }
 
 function Panel({ title, children }: { title: string; children: ReactNode }) {
@@ -102,22 +110,36 @@ function Sizing({ result, inputs }: { result: Result; inputs: PlanInputs }) {
   </div>;
 }
 
-function AssessmentEditor({ step, draft, setDraft, saved, onSave, busy, readOnly }: {
+function AssessmentEditor({ step, draft, setDraft, saved, onSave, busy, readOnly, preferredTier }: {
   step: number; draft: PlanInputs; setDraft: (value: PlanInputs) => void; saved: Assessment | undefined;
-  onSave: (event: FormEvent) => void; busy: boolean; readOnly: boolean;
+  onSave: (event: FormEvent) => void; busy: boolean; readOnly: boolean; preferredTier?: string | null;
 }) {
   const [caseIndex, setCaseIndex] = useState(1);
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [accelerators, setAccelerators] = useState<Accelerator[]>([]);
+  useEffect(() => {
+    if (step !== 6 || draft.mode === 'managed_api') return;
+    const controller = new AbortController();
+    void request<Accelerator[]>('/api/v1/catalog/accelerators', { signal: controller.signal })
+      .then(setAccelerators, () => {});
+    return () => controller.abort();
+  }, [step, draft.mode]);
+  const typical = startingInputs(draft.task);
   const selected = draft.cases[caseIndex];
   const set = <K extends keyof PlanInputs>(key: K, value: PlanInputs[K]) => setDraft({ ...draft, [key]: value });
   const str = (key: 'task' | 'model_id' | 'runtime' | 'precision' | 'sku' | 'region' | 'provider', label: string) =>
-    <TextField size="small" required label={label} value={draft[key]} onChange={(e) => set(key, e.target.value)} />;
-  const num = (key: { [K in keyof PlanInputs]: PlanInputs[K] extends number ? K : never }[keyof PlanInputs],
+    <div className="field-with-info">
+      <TextField size="small" required label={label} value={draft[key]} onChange={(e) => set(key, e.target.value)} />
+      <FieldInfoPopover fieldKey={key} label={label} />
+    </div>;
+  const num = (key: { [K in keyof PlanInputs]-?: PlanInputs[K] extends number ? K : never }[keyof PlanInputs],
     label: string, options?: NumericOptions) =>
-    <Numeric label={label} value={draft[key]} onChange={(value) => set(key, value ?? 0)} {...options} />;
+    <Numeric label={label} value={draft[key]} infoKey={key} typical={typical[key]} onChange={(value) => set(key, value ?? 0)} {...options} />;
   type DemandKey = Exclude<keyof DemandCase, 'name'>;
   const caseNum = (key: DemandKey, label: string, options?: NumericOptions) =>
-    <Numeric label={label} value={selected[key]} {...options} onChange={(value) => set('cases',
-      draft.cases.map((item, index) => index === caseIndex ? { ...item, [key]: value ?? 0 } : item))} />;
+    <Numeric label={label} value={selected[key] ?? null} infoKey={key} typical={typical.cases[caseIndex][key] ?? undefined} {...options}
+      onChange={(value) => set('cases', draft.cases.map((item, index) => index === caseIndex ?
+        { ...item, [key]: key.startsWith('observed_') ? value : value ?? 0 } : item))} />;
   const result = saved?.plan?.result;
   return <>
     <form onSubmit={onSave}>
@@ -131,6 +153,8 @@ function AssessmentEditor({ step, draft, setDraft, saved, onSave, busy, readOnly
             {caseNum('active_users', 'Active users', { min: 1, step: 1 })}
             {caseNum('interval_seconds', 'Observation window (seconds)', { min: 1, step: 1 })}
             {caseNum('turns_per_user', 'Turns per active user', { min: .001 })}
+            {caseNum('observed_work_units', 'Observed business units in the window', { min: .001 })}
+            {caseNum('turns_per_work_unit', 'Turns per business unit', { min: .001 })}
             {caseNum('calls_per_turn', 'Model calls per turn', { min: .001 })}
             {caseNum('cache_hit_rate', 'Semantic cache hit fraction', { max: .999 })}
             {caseNum('service_seconds', 'Mean service time (seconds)', { min: .01 })}
@@ -142,6 +166,13 @@ function AssessmentEditor({ step, draft, setDraft, saved, onSave, busy, readOnly
             {caseNum('retrieval_tokens', 'Retrieved context tokens', { step: 1 })}
             {caseNum('generation_tokens', 'Generation reserve tokens', { min: 1, step: 1 })}
           </div>
+          <details><summary>Derive service time from measured tokens</summary>
+            <p>Use measured average times from the same workload. Estimated duration uses time to the first token plus time for the remaining tokens.</p>
+            <div className="assessment-form">
+              {caseNum('observed_ttft_ms', 'Measured mean time to first token (ms)', { min: .001 })}
+              {caseNum('observed_tpot_ms', 'Measured mean time per following token (ms)', { min: .001 })}
+            </div>
+          </details>
         </Panel>}
         {step === 4 && <div className="assessment-columns">
           <Panel title="Deployment constraints">
@@ -161,8 +192,22 @@ function AssessmentEditor({ step, draft, setDraft, saved, onSave, busy, readOnly
           </Panel>
         </div>}
         {step === 5 && <Panel title="Model and deployment candidate">
+          <Button variant="outlined" onClick={() => setCatalogOpen(true)}>Browse model and hosting catalog</Button>
+          <ModelCatalogPicker open={catalogOpen} mode={draft.mode} preferredTier={preferredTier}
+            onClose={() => setCatalogOpen(false)} onSelect={(model) => {
+              setDraft({ ...draft, model_id: model.model_id, provider: model.provider, sku: model.sku,
+                region: model.region ?? draft.region, model_context: model.context_tokens,
+                runtime: draft.mode === 'managed_api' ? 'Provider API' : 'vLLM candidate',
+                precision: draft.mode === 'managed_api' ? 'Provider managed' : 'Confirm deployment precision',
+                attention_layers: model.attention_layers, kv_heads: model.kv_heads, head_dimension: model.head_dimension,
+                weight_overhead_factor: draft.mode === 'managed_api' ? 1 : 1.12,
+                parameters_b: model.parameters_b ?? draft.parameters_b, availability_confirmed: false,
+                data_policy_confirmed: false, input_usd_per_million: model.usd_input_per_million,
+                output_usd_per_million: model.usd_output_per_million, gpu_usd_per_hour: null });
+              setCatalogOpen(false);
+            }} />
           <div className="assessment-form">
-            <Selection label="Deployment mode" value={draft.mode} onChange={(value) => set('mode', value as Mode)}>
+            <Selection label="Deployment mode" value={draft.mode} onChange={(value) => { set('mode', value as Mode); setCatalogOpen(true); }}>
               {Object.entries(labels).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
             </Selection>
             {str('model_id', 'Model ID or revision')}{str('runtime', 'Serving runtime')}
@@ -182,6 +227,15 @@ function AssessmentEditor({ step, draft, setDraft, saved, onSave, busy, readOnly
                 <Numeric label="Input USD per million tokens" value={draft.input_usd_per_million} onChange={(v) => set('input_usd_per_million', v)} />
                 <Numeric label="Output USD per million tokens" value={draft.output_usd_per_million} onChange={(v) => set('output_usd_per_million', v)} />
               </> : <>
+                <Selection label="Reference accelerator" value={accelerators.some((gpu) => gpu.id === draft.sku) ? draft.sku : ''}
+                  onChange={(name) => {
+                    const gpu = accelerators.find((item) => item.id === name);
+                    if (gpu) setDraft({ ...draft, sku: gpu.id, gpu_memory_gib: gpu.memory_gib,
+                      gpu_usd_per_hour: null, availability_confirmed: false });
+                  }}>
+                  <option value="">Select an accelerator</option>
+                  {accelerators.map((gpu) => <option key={gpu.id} value={gpu.id}>{gpu.id} · {gpu.memory_gib} GiB</option>)}
+                </Selection>
                 {num('parameters_b', 'Total model parameters (billions)', { min: .001 })}
                 {num('weight_bits', 'Average bits per weight', { min: 1, max: 32 })}
                 {num('gpu_memory_gib', 'Memory per GPU (GiB)', { min: 1 })}
@@ -197,6 +251,37 @@ function AssessmentEditor({ step, draft, setDraft, saved, onSave, busy, readOnly
               {num('ramp_months', 'Months to full adoption', { min: 1, max: 36, step: 1 })}
               {num('one_time_usd', 'One-time deployment cost (USD)')}
             </div>
+          </Panel>
+          <Panel title="Comparison and sizing assumptions">
+            <label className="comparison-slider">Private inference share for hybrid · {Math.round((draft.private_request_fraction ?? .8) * 100)}%
+              <input type="range" min="5" max="95" step="5" value={(draft.private_request_fraction ?? .8) * 100}
+                onChange={(event) => set('private_request_fraction', Number(event.target.value) / 100)} />
+            </label>
+            <details><summary>Show physics and formula</summary>
+              <p>In-flight requests = arrival rate × mean service time. Active replicas use the larger of the
+                throughput and slot requirements. Failover replicas are added after that calculation.</p>
+              <p>Cache bytes per token = 2 × layers × KV heads × head dimension × bytes per cache element for
+                conventional attention. Use the measured byte override for other architectures.</p>
+              <div className="assessment-form">
+                <Numeric label="Concurrent sequence slots per replica" min={1} step={1}
+                  value={draft.sequence_slots_per_replica ?? null} onChange={(v) => set('sequence_slots_per_replica', v)} />
+                {draft.mode !== 'managed_api' && <>
+                  <Numeric label="Attention layers" min={1} step={1} value={draft.attention_layers ?? null} onChange={(v) => set('attention_layers', v)} />
+                  <Numeric label="Key/value heads" min={1} step={1} value={draft.kv_heads ?? null} onChange={(v) => set('kv_heads', v)} />
+                  <Numeric label="KV head dimension" min={1} step={1} value={draft.head_dimension ?? null} onChange={(v) => set('head_dimension', v)} />
+                  <Numeric label="Bytes per cache element" min={1} max={4} step={1} value={draft.kv_element_bytes ?? 2} onChange={(v) => set('kv_element_bytes', v ?? 2)} />
+                  <Numeric label="Weight allocation multiplier" min={1} max={3} value={draft.weight_overhead_factor ?? 1}
+                    onChange={(v) => set('weight_overhead_factor', v ?? 1)} />
+                </>}
+                {draft.mode === 'managed_api' ?
+                  <Numeric label="Private comparison GPU USD/hour" value={draft.gpu_usd_per_hour} onChange={(v) => set('gpu_usd_per_hour', v)} /> : <>
+                    <Numeric label="Regional API comparison input USD per million tokens" value={draft.input_usd_per_million}
+                      onChange={(v) => set('input_usd_per_million', v)} />
+                    <Numeric label="Regional API comparison output USD per million tokens" value={draft.output_usd_per_million}
+                      onChange={(v) => set('output_usd_per_million', v)} />
+                  </>}
+              </div>
+            </details>
           </Panel>
           <Panel title="Supporting pipeline components">
             <p>Record the planned footprint and cost for ingestion, search, storage, cache, guardrails, gateway, and observability.</p>
@@ -329,7 +414,7 @@ function ReadinessControls({ endpoint, version, saved, readOnly, admin, step, ve
     try {
       const item = await request<{ id: string }>(`${endpoint}/price-snapshots/azure-retail`, jsonPost({
         sku: plan.inputs.sku, region: plan.inputs.region, meter_id: data.get('meter'),
-        gpus_per_vm: Number(data.get('gpus')),
+        gpus_per_vm: Number(data.get('gpus')), pricing_term: data.get('term'),
       }));
       await reload(); setPrice(item.id); setAddingPrice(false);
     } catch (e) { setError(describeError(e)); } finally { setBusy(false); }
@@ -352,6 +437,7 @@ function ReadinessControls({ endpoint, version, saved, readOnly, admin, step, ve
   const otherExpected = otherResult?.cases.find((item) => item.name === 'expected');
   const currentCost = expected?.monthly_usd;
   const otherCost = otherExpected?.monthly_usd;
+  const componentsCost = result.components.reduce((total, component) => total + component.quantity * component.monthly_usd, 0);
   const gatesPassed = Object.values(readiness?.gates ?? {}).filter(Boolean).length;
   const selectedBenchmark = saved.approval?.checklist.measurements ?? readiness?.measurements ?? [];
   useEffect(() => {
@@ -383,7 +469,7 @@ function ReadinessControls({ endpoint, version, saved, readOnly, admin, step, ve
   return <>
     {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
     {step === 7 ? <>
-      <Panel title="Benchmark evidence and workload coverage">
+      <Panel title="Rush-hour and server-crash tests">
         <div className="assessment-form">
           <Selection label="Benchmark import" value={benchmark} onChange={setBenchmark}>
             <option value="">Select benchmark evidence</option>
@@ -403,10 +489,16 @@ function ReadinessControls({ endpoint, version, saved, readOnly, admin, step, ve
       <div className="stress-grid">
         {['steady', 'burst', 'cold_start', 'failover'].map((scenario) => {
           const metric = selectedBenchmark.find((item) => item.scenario === scenario);
-          return <Panel key={scenario} title={scenario === 'cold_start' ? 'Cold start' : scenario.replace(/^./, (c) => c.toUpperCase())}>
+          const names: Record<string, string> = { steady: 'Steady traffic', burst: 'Monday rush-hour test',
+            cold_start: 'Cold start', failover: 'Server-crash test (N+1)' };
+          const targetMeasured = readiness?.scenarios[scenario];
+          return <Panel key={scenario} title={names[scenario]}>
             {metric ? <>
-              <Chip label={readiness?.scenarios[scenario] ? 'Meets targets' : 'Below target or incompatible'}
-                color={readiness?.scenarios[scenario] ? 'success' : 'warning'} size="small" />
+              <Chip label={targetMeasured ? 'Meets targets' : 'Below target or incompatible'}
+                color={targetMeasured ? 'success' : 'warning'} size="small" />
+              <meter className={targetMeasured ? 'stress-pass' : 'stress-fail'} min={0} max={1}
+                value={Math.min(1, metric.sustained_calls_per_second / Math.max(.001, plan.result.cases.at(-1)?.burst_calls_per_second ?? 1))}
+                aria-label="Measured sustained throughput as a fraction of peak demand" />
               <div className="metric-row"><span>p95 TTFT</span><strong>{formatNumber(metric.p95_ttft_ms)} ms</strong></div>
               <div className="metric-row"><span>p95 TPOT</span><strong>{formatNumber(metric.p95_tpot_ms)} ms/token</strong></div>
               <div className="metric-row"><span>Sustained throughput</span><strong>{formatNumber(metric.sustained_calls_per_second, 3)} calls/s</strong></div>
@@ -423,8 +515,18 @@ function ReadinessControls({ endpoint, version, saved, readOnly, admin, step, ve
         <Panel title="Production readiness"><strong>{gatesPassed}/4 gates</strong></Panel>
       </div>
       <div className="assessment-columns">
-        <Panel title="Scenario diff and lifecycle cost">
+        <Panel title="Final cost breakdown and scenario comparison">
           {scenarioPicker}
+          <dl className="cost-breakdown">
+            <dt>Model serving per month</dt><dd>{currency(currentCost == null ? null : currentCost - componentsCost)}</dd>
+            <dt>Supporting services per month</dt><dd>{currency(componentsCost)}</dd>
+            <dt>One-time setup</dt><dd>{currency(plan.inputs.one_time_usd)}</dd>
+          </dl>
+          {typeof currentCost === 'number' && currentCost > 0 && <div className="monthly-cost-bar"
+            role="img" aria-label={`Expected monthly cost ${currency(currentCost)}, including ${currency(componentsCost)} in supporting services`}>
+            <span style={{ width: `${Math.max(0, 1 - componentsCost / currentCost) * 100}%` }}>Model serving</span>
+            {componentsCost > 0 && <span style={{ width: `${Math.min(1, componentsCost / currentCost) * 100}%` }}>Supporting services</span>}
+          </div>}
           {comparison && !comparison.plan && <Alert severity="info">Save an assessment in {comparison.label} to compare it.</Alert>}
           <CostCurve first={expected?.cumulative_usd} second={otherExpected?.cumulative_usd}
             firstLabel={version.versionLabel} secondLabel={comparison?.label} />
@@ -448,7 +550,7 @@ function ReadinessControls({ endpoint, version, saved, readOnly, admin, step, ve
               startIcon={<Download size={17} />} variant="outlined">Export {comparison?.plan ? 'comparison' : 'proposal'} (.{exportFormat})</Button>
           </div>
         </Panel>
-        <Panel title="Production readiness and sign-off">
+        <Panel title="Four production checks and sign-off">
           {locked ? <Alert severity="success">Approved · operational owner: {saved.approval?.owner_team}</Alert> :
             <div className="assessment-form">
               <Selection label="Approval benchmark" value={benchmark} onChange={setBenchmark}>
@@ -481,8 +583,15 @@ function ReadinessControls({ endpoint, version, saved, readOnly, admin, step, ve
               <TextField size="small" required name="meter" label="Azure Retail meter ID" />
               <TextField size="small" required name="gpus" label="GPUs per Azure VM" type="number"
                 inputProps={{ min: 1, max: 16, step: 1 }} />
+              <label className="assessment-select"><span>Azure pricing term</span><select name="term">
+                <option value="on_demand">On demand</option><option value="one_year_reservation">One-year reservation</option>
+              </select></label>
               <Button type="submit" variant="outlined" disabled={busy}>Fetch Azure retail price</Button>
             </form>}
+          {readiness?.hosting_policy?.pending && <Alert severity="info">Hosting policy validation is waiting for evidence synthesis.</Alert>}
+          {readiness?.hosting_policy?.violations.map((item) => <Alert key={item.message} severity="error">
+            {item.message}<CitationList sources={item.sources} workspace={endpoint.split('/').at(-1)!} />
+          </Alert>)}
           <ul className="gate-list">{Object.entries(gateNames).map(([key, name]) => <li key={key}>
             <span>{name}</span><Chip label={readiness?.gates[key] ? 'Passed' : 'Pending'}
               color={readiness?.gates[key] ? 'success' : 'warning'} size="small" />
@@ -585,6 +694,8 @@ export function AssessmentWorkspace({ workspace, version, versions, step, view }
     {step === 3 && Object.keys(selectedEvidence).length > 0 && <Button onClick={() => setSelectedEvidence({})}>
       Keep draft values and clear newly applied citation links
     </Button>}
+    {(step === 6 || step === 8) && saved?.plan && <DeploymentComparison
+      endpoint={`${endpoint}/versions/${version.id}`} revision={saved.plan.revision} />}
     {step === 5 && modelAdvice && (modelAdvice.model_stack || modelAdvice.hosting_track) &&
       <Panel title="Model stack from enterprise evidence">
         <GraphRecommendationSummary suggested={modelAdvice} />
@@ -599,6 +710,7 @@ export function AssessmentWorkspace({ workspace, version, versions, step, view }
       </Suspense> : <Alert severity="info">Calculate and save a current sizing plan in Step 6 to view the topology.</Alert>
       : step <= 6 ?
       <AssessmentEditor step={step} draft={draft} setDraft={setDraft} saved={saved}
+        preferredTier={modelAdvice?.preferred_tier}
         onSave={save} busy={busy} readOnly={readOnly} /> :
       saved.plan && !saved.plan.stale ? <ReadinessControls endpoint={endpoint} version={version} saved={saved} readOnly={readOnly}
         admin={workspace.role === 'admin'} step={step} versions={versions} comparisonOnly={view === 'diff'}

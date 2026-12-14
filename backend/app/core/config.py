@@ -30,11 +30,16 @@ class Settings(BaseSettings):
     neo4j_user: str = "neo4j"
     neo4j_password: SecretStr | None = None
     neo4j_database: str = "neo4j"
+    llm_provider: str | None = None
+    azure_openai_endpoint: str | None = None
+    azure_openai_api_key: SecretStr | None = None
+    azure_openai_deployment_name: str | None = None
     knowledge_llm_model: str | None = None
     knowledge_llm_api_key: SecretStr | None = None
     knowledge_llm_enabled: bool = True
     knowledge_llm_base_url: str = "https://api.openai.com/v1"
     knowledge_llm_auth: Literal["bearer", "api-key", "none"] = "bearer"
+    knowledge_llm_response: Literal["json_schema", "json_object"] = "json_schema"
     vision_model: str | None = None
     vision_api_key: SecretStr | None = None
     vision_enabled: bool = True
@@ -43,7 +48,22 @@ class Settings(BaseSettings):
     ocr_max_regions: int = Field(default=48, ge=1, le=200)
 
     @model_validator(mode="after")
-    def validate_graph_credentials(self):
+    def configure_providers(self):
+        provider = (self.llm_provider or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if provider in {"azure", "azure_openai"}:
+            for prefix in ("knowledge_llm", "vision"):
+                if not getattr(self, f"{prefix}_enabled") or getattr(self, f"{prefix}_model"):
+                    continue
+                if not self.azure_openai_endpoint or not self.azure_openai_deployment_name:
+                    raise ValueError("Set AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_DEPLOYMENT_NAME for Azure OpenAI")
+                base = self.validate_model_url(self.azure_openai_endpoint)
+                endpoint = urlsplit(base)
+                if endpoint.scheme != "https" or endpoint.path not in {"", "/openai/v1"}:
+                    raise ValueError("AZURE_OPENAI_ENDPOINT must be an HTTPS resource URL or its /openai/v1 base")
+                setattr(self, f"{prefix}_base_url", base if endpoint.path else f"{base}/openai/v1")
+                setattr(self, f"{prefix}_model", self.azure_openai_deployment_name)
+                setattr(self, f"{prefix}_api_key", self.azure_openai_api_key)
+                setattr(self, f"{prefix}_auth", "api-key")
         if self.graph_backend == "neo4j" and (
             self.neo4j_password is None or not self.neo4j_password.get_secret_value().strip()
         ):

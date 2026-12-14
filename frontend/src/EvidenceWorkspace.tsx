@@ -13,10 +13,11 @@ interface Props {
   update: (version: Version) => void;
   routeStep: string;
   goToReview: () => void;
+  openStep: (step: string) => void;
   readOnly: boolean;
 }
 
-export function EvidenceWorkspace({ workspace, version, update, routeStep, goToReview, readOnly }: Props) {
+export function EvidenceWorkspace({ workspace, version, update, routeStep, goToReview, openStep, readOnly }: Props) {
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [offset, setOffset] = useState(0);
   const [error, setError] = useState('');
@@ -112,7 +113,7 @@ export function EvidenceWorkspace({ workspace, version, update, routeStep, goToR
   return <>
     {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
     {routeStep === 'step2' ? <EvidenceInspectorView artifacts={artifacts} endpoint={endpoint}
-      workspace={workspace} version={version} update={update} readOnly={readOnly}
+      workspace={workspace} version={version} update={update} readOnly={readOnly} openStep={openStep}
       offset={offset} setOffset={setOffset} upload={upload} busyUpload={busy} /> :
       <>
         <div className="page-heading"><div><h1>1. Solution Intake &amp; Evidence</h1>
@@ -127,7 +128,7 @@ export function EvidenceWorkspace({ workspace, version, update, routeStep, goToR
             <section className="glass-panel panel-body">
               <h2>Evidence upload</h2>
               <input ref={fileInput} type="file" hidden multiple aria-label="Select evidence files"
-                accept=".pdf,.docx,.xlsx,.csv,.md,.txt,.png,.jpg,.jpeg"
+                accept=".pdf,.docx,.pptx,.xlsx,.csv,.md,.txt,.png,.jpg,.jpeg"
                 onChange={(event) => { void upload(event.target.files); event.target.value = ''; }} />
               <button type="button" className={`dropzone ${dragging ? 'dragging' : ''}`}
                 disabled={readOnly || busy} onClick={() => fileInput.current?.click()}
@@ -135,7 +136,7 @@ export function EvidenceWorkspace({ workspace, version, update, routeStep, goToR
                 onDragLeave={() => setDragging(false)}
                 onDrop={(event) => { event.preventDefault(); setDragging(false); void upload(event.dataTransfer.files); }}>
                 <UploadCloud size={38} /><strong>{busy ? 'Uploading files…' : 'Drop files or browse'}</strong>
-                <span>PDF, DOCX, XLSX, CSV, MD, TXT, PNG, JPG · up to 20 MB per file</span>
+                <span>PDF, DOCX, PPTX, XLSX, CSV, MD, TXT, PNG, JPG · up to 20 MB per file</span>
               </button>
               {!readOnly && <div className="topology-actions" style={{ marginTop: 12, gap: 8 }}>
                 <TextField label="Public website URL" size="small" value={publicWebsite}
@@ -148,6 +149,10 @@ export function EvidenceWorkspace({ workspace, version, update, routeStep, goToR
               {artifacts.length ? <div className="table-scroll"><table><thead><tr><th>File</th><th>Status</th></tr></thead>
                 <tbody>{artifacts.map((item) => <tr key={item.id}><td>{item.file_name}</td>
                   <td><Status value={item.processing_status} />
+                    {item.triage && <p className="artifact-triage">
+                      {item.triage.classified_units} content sections · {item.triage.high_signal_units} high-signal · {item.triage.table_blocks} tables profiled
+                      {!!item.triage.cover_units_skipped && ` · ${item.triage.cover_units_skipped} cover sections skipped`}
+                    </p>}
                     {item.job_id && item.processing_status === 'running' && jobProgress[item.job_id] !== undefined &&
                       <progress max={100} value={jobProgress[item.job_id]} aria-label={`Progress for ${item.file_name}`} />}
                   </td></tr>)}</tbody></table></div> : <p className="empty">Uploaded files will appear here.</p>}

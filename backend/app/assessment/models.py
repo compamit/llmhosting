@@ -14,9 +14,13 @@ class DemandCase(Contract):
     active_users: int = Field(ge=1, le=100_000_000)
     interval_seconds: int = Field(ge=1, le=31_536_000)
     turns_per_user: float = Field(gt=0, le=100_000)
+    observed_work_units: float | None = Field(default=None, gt=0, le=10**12)
+    turns_per_work_unit: float = Field(default=1, gt=0, le=100_000)
     calls_per_turn: float = Field(gt=0, le=1_000)
     cache_hit_rate: float = Field(default=0, ge=0, lt=1)
     service_seconds: float = Field(gt=0, le=86_400)
+    observed_ttft_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    observed_tpot_ms: float | None = Field(default=None, gt=0, le=3_600_000)
     burst_multiplier: float = Field(default=1, ge=1, le=1000)
     # Jointly observed/estimated scenario values, rather than independently added percentiles.
     system_tokens: int = Field(default=0, ge=0, le=10_000_000)
@@ -25,6 +29,12 @@ class DemandCase(Contract):
     history_tokens: int = Field(default=0, ge=0, le=10_000_000)
     retrieval_tokens: int = Field(default=0, ge=0, le=10_000_000)
     generation_tokens: int = Field(ge=1, le=10_000_000)
+
+    @model_validator(mode="after")
+    def paired_latency(self):
+        if (self.observed_ttft_ms is None) != (self.observed_tpot_ms is None):
+            raise ValueError("Enter both observed latency values or leave both blank")
+        return self
 
 
 class Component(Contract):
@@ -55,6 +65,13 @@ class AssessmentInput(Contract):
     gpu_memory_gib: float = Field(default=0, ge=0, le=4096)
     # Must incorporate architecture, cache precision and sharding behavior.
     kv_bytes_per_token: int = Field(default=0, ge=0, le=100_000_000)
+    attention_layers: int | None = Field(default=None, ge=1, le=1000)
+    kv_heads: int | None = Field(default=None, ge=1, le=4096)
+    head_dimension: int | None = Field(default=None, ge=1, le=4096)
+    kv_element_bytes: int = Field(default=2, ge=1, le=4)
+    weight_overhead_factor: float = Field(default=1, ge=1, le=3)
+    sequence_slots_per_replica: int | None = Field(default=None, ge=1, le=1_000_000)
+    private_request_fraction: float = Field(default=0.8, gt=0, lt=1)
     headroom_fraction: float = Field(default=0.15, ge=0.05, le=0.6)
     runtime_gib: float = Field(default=0, ge=0, le=4096)
     cpu_seconds_per_call: float = Field(default=0, ge=0, le=1_000)
@@ -77,7 +94,11 @@ class AssessmentInput(Contract):
     def consistent_cases(self):
         if {case.name for case in self.cases} != {"low", "expected", "peak"}:
             raise ValueError("Provide one low, expected and peak case")
-        if self.mode != "managed_api" and min(self.parameters_b, self.gpu_memory_gib, self.kv_bytes_per_token) <= 0:
+        architecture = (self.attention_layers, self.kv_heads, self.head_dimension)
+        if any(architecture) and not all(architecture):
+            raise ValueError("Provide all three cache architecture dimensions or leave all blank")
+        if self.mode != "managed_api" and (min(self.parameters_b, self.gpu_memory_gib) <= 0
+                                           or (not self.kv_bytes_per_token and not all(architecture))):
             raise ValueError("GPU deployment requires model weight, GPU memory and KV-cache inputs")
         return self
 
@@ -99,6 +120,7 @@ class PriceImport(Contract):
     output_usd_per_million: float | None = Field(default=None, ge=0, le=1_000_000)
     gpu_usd_per_hour: float | None = Field(default=None, ge=0, le=1_000_000)
     gpus_per_billing_unit: int = Field(default=1, ge=1, le=16)
+    one_year_reservation_usd_per_vm: float | None = Field(default=None, gt=0, le=10**9)
 
 
 class LoadMeasurement(Contract):

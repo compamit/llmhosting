@@ -1,9 +1,12 @@
 import type { WorkloadEvidenceLink } from './WorkloadEvidence';
+import type { HostingPolicy } from './components/LineageDetails';
 
 export type Mode = 'managed_api' | 'managed_endpoint' | 'self_hosted';
 export interface DemandCase {
   name: 'low' | 'expected' | 'peak';
   active_users: number; interval_seconds: number; turns_per_user: number; calls_per_turn: number;
+  observed_work_units?: number | null; turns_per_work_unit?: number;
+  observed_ttft_ms?: number | null; observed_tpot_ms?: number | null;
   cache_hit_rate: number; service_seconds: number; burst_multiplier: number;
   system_tokens: number; user_tokens: number; tool_tokens: number; history_tokens: number;
   retrieval_tokens: number; generation_tokens: number;
@@ -20,6 +23,9 @@ export interface PlanInputs {
   failover_replicas: number; replicas_per_failure_domain: number;
   estimated_calls_per_replica_second: number; parameters_b: number; weight_bits: number;
   gpu_memory_gib: number; kv_bytes_per_token: number; headroom_fraction: number; runtime_gib: number;
+  attention_layers?: number | null; kv_heads?: number | null; head_dimension?: number | null;
+  kv_element_bytes?: number; weight_overhead_factor?: number; sequence_slots_per_replica?: number | null;
+  private_request_fraction?: number;
   cpu_seconds_per_call: number; ram_gib_per_replica: number; active_hours_per_month: number;
   gpu_billed_hours_per_month: number; task_success_rate: number; ttft_slo_ms: number;
   tpot_slo_ms: number; month_one_adoption: number; ramp_months: number; one_time_usd: number;
@@ -60,6 +66,7 @@ export interface Price {
 export interface Readiness {
   ready: boolean; revision: number; gates: Record<string, boolean>; scenarios: Record<string, boolean>;
   measurements: Measurement[]; priced_result: Result | null;
+  hosting_policy?: HostingPolicy;
 }
 
 export const gateNames: Record<string, string> = {

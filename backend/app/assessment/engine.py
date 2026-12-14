@@ -10,16 +10,21 @@ DEPLOYMENT_FIELDS = ("model_id", "runtime", "precision", "sku", "provider", "reg
 
 
 def demand(case: DemandCase) -> dict:
-    turns = case.active_users * case.turns_per_user / case.interval_seconds
+    turn_count = (case.observed_work_units * case.turns_per_work_unit if case.observed_work_units is not None
+                  else case.active_users * case.turns_per_user)
+    turns = turn_count / case.interval_seconds
     calls = turns * case.calls_per_turn * (1 - case.cache_hit_rate)
     burst_calls = calls * case.burst_multiplier
+    service_seconds = ((case.observed_ttft_ms + (case.generation_tokens - 1) * case.observed_tpot_ms) / 1000
+                       if case.observed_ttft_ms is not None and case.observed_tpot_ms is not None
+                       else case.service_seconds)
     input_tokens = sum((case.system_tokens, case.user_tokens, case.tool_tokens,
                         case.history_tokens, case.retrieval_tokens))
     return {
         "name": case.name, "turns_per_second": turns, "calls_per_second": calls,
         "burst_calls_per_second": burst_calls,
-        "mean_in_flight": calls * case.service_seconds,
-        "burst_in_flight": ceil(burst_calls * case.service_seconds),
+        "mean_in_flight": calls * service_seconds,
+        "burst_in_flight": ceil(burst_calls * service_seconds),
         "input_tokens": input_tokens, "output_tokens": case.generation_tokens,
         "context_tokens": input_tokens + case.generation_tokens,
         "requests_per_minute": ceil(burst_calls * 60),
@@ -35,8 +40,12 @@ def calculate(config: AssessmentInput, price: PriceImport | None = None) -> dict
         raise ValueError("Input context and generation reserve exceed the model context limit")
 
     unit_capacity = config.estimated_calls_per_replica_second
+    kv_bytes = (2 * config.attention_layers * config.kv_heads * config.head_dimension * config.kv_element_bytes
+                if config.attention_layers and config.kv_heads and config.head_dimension else config.kv_bytes_per_token)
     for case in profiles:
         active = max(1, ceil(case["burst_calls_per_second"] / unit_capacity))
+        if config.sequence_slots_per_replica is not None:
+            active = max(active, ceil(case["burst_in_flight"] / config.sequence_slots_per_replica))
         planned = active + config.failover_replicas
         result = {"active_replicas": active, "planned_replicas": planned,
                   "estimated_capacity_calls_per_second": active * unit_capacity}
@@ -44,8 +53,8 @@ def calculate(config: AssessmentInput, price: PriceImport | None = None) -> dict
             result.update(gpus_per_replica=0, total_gpus=0)
         else:
             per_replica_context = ceil(case["burst_in_flight"] / active) * case["context_tokens"]
-            kv_gib = per_replica_context * config.kv_bytes_per_token / GIB
-            weights_gib = config.parameters_b * 1e9 * config.weight_bits / 8 / GIB
+            kv_gib = per_replica_context * kv_bytes / GIB
+            weights_gib = config.parameters_b * 1e9 * config.weight_bits / 8 * config.weight_overhead_factor / GIB
             needed = kv_gib + weights_gib + config.runtime_gib
             count = next((n for n in (1, 2, 4, 8)
                           if needed <= n * config.gpu_memory_gib * (1 - config.headroom_fraction)), None)
@@ -79,6 +88,8 @@ def calculate(config: AssessmentInput, price: PriceImport | None = None) -> dict
             if rates.input_usd_per_million is not None and rates.output_usd_per_million is not None:
                 compute = calls_monthly * (case["input_tokens"] * rates.input_usd_per_million +
                                           case["output_tokens"] * rates.output_usd_per_million) / 1e6
+        elif price and price.one_year_reservation_usd_per_vm is not None:
+            compute = sizing["billed_gpus"] / billing_unit * price.one_year_reservation_usd_per_vm / 12
         elif rates.gpu_usd_per_hour is not None:
             compute = sizing["billed_gpus"] * config.gpu_billed_hours_per_month * rates.gpu_usd_per_hour
         case["monthly_successful_tasks"] = turns_monthly * config.task_success_rate
@@ -108,6 +119,73 @@ def calculate(config: AssessmentInput, price: PriceImport | None = None) -> dict
             "Managed API capacity uses planning units. Provider quotas and billed token tiers need confirmation.",
         ],
     }
+
+
+def compare_deployment_tracks(config: AssessmentInput, regional_api: dict | None, private_model: dict) -> dict:
+    """Evaluate alternatives using the same demand and explicitly provisional deployment inputs."""
+    regional_api = regional_api or {}
+
+    def rate(name, current):
+        value = regional_api.get(name, current)
+        return float(value) if value is not None else None
+
+    configured_api = config.mode == "managed_api" and config.input_usd_per_million is not None and config.output_usd_per_million is not None
+    api = config.model_copy(update={
+        "mode": "managed_api",
+        "model_id": config.model_id if configured_api else regional_api.get("model_id", "Regional model API"),
+        "input_usd_per_million": config.input_usd_per_million if configured_api else rate("usd_input_per_million", None),
+        "output_usd_per_million": config.output_usd_per_million if configured_api else rate("usd_output_per_million", None),
+        "model_context": config.model_context if configured_api else regional_api.get("context_tokens", config.model_context),
+    })
+    fallback = config.mode == "managed_api"
+    private = config.model_copy(update={
+        "mode": "self_hosted", "weight_overhead_factor": 1.12,
+        **(private_model if fallback else {}),
+    })
+
+    def scaled(track, fraction):
+        return track.model_copy(update={"cases": [
+            case.model_copy(update={"calls_per_turn": case.calls_per_turn * fraction}) for case in track.cases
+        ], "components": [], "one_time_usd": 0})
+
+    def option(code, title, legs, dependencies):
+        try:
+            results = [calculate(scaled(track, fraction)) for track, fraction in legs]
+        except ValueError as error:
+            return {"id": code, "title": title, "blocker": str(error), "dependencies": dependencies}
+        costs = [result["monthly_cost_range_usd"] for result in results]
+        fixed = sum(component.quantity * component.monthly_usd for component in config.components)
+        totals = [round(fixed + sum(cost[i] for cost in costs), 2) for i in range(2)] if all(costs) else None
+        series = [next(case for case in result["cases"] if case["name"] == "expected").get("cumulative_usd") for result in results]
+        annual = round(config.one_time_usd + fixed * 12 + sum(value[11] for value in series), 2) if all(series) else None
+        return {"id": code, "title": title, "dependencies": dependencies, "monthly_cost_range_usd": totals,
+                "annual_expected_usd": annual, "gpus": sum(result["sizing"]["total_gpus"] for result in results),
+                "legs": [{"model": track.model_id, "fraction": fraction, "mode": track.mode,
+                          "replicas": result["sizing"]["planned_replicas"],
+                          "peak_rpm": result["cases"][-1]["requests_per_minute"]}
+                         for (track, fraction), result in zip(legs, results, strict=True)]}
+
+    fraction = config.private_request_fraction
+    options = [
+        option("regional", "Regional managed API", [(api, 1)],
+               ["Confirm regional endpoint, data eligibility, quota and rates."]),
+        option("hybrid", "Private inference + regional API", [(private, fraction), (api, 1 - fraction)],
+               ["Allow API routing only for approved data classes. Validate each route independently."]),
+        option("sovereign", "Self-managed sovereign GPU cluster", [(private, 1)],
+               ["Confirm hardware capacity, operating costs, and target-region placement."]),
+    ]
+    priced = [entry for entry in options if entry.get("annual_expected_usd") is not None]
+    cheapest = min(priced, key=lambda entry: entry["annual_expected_usd"], default=None)
+    if any(entry.get("blocker") for entry in options):
+        verdict = "Resolve the context or capacity limits shown before comparing all three tracks."
+    elif cheapest and len(priced) == 3:
+        verdict = (f"{cheapest['title']} has the lowest modeled 12-month cost across all three options. "
+                   "Confirm placement and workload quality before selecting it.")
+    else:
+        verdict = "A cost-based comparison requires planning rates for both the managed endpoint and private GPU infrastructure."
+    return {"options": options, "verdict": verdict,
+            "shared_components": [item.model_dump() for item in config.components],
+            "engineering_cost": config.one_time_usd, "private_reference_hardware": fallback}
 
 
 def qualify(config, result, benchmark: BenchmarkImport | None, price: PriceImport | None, owner: bool,

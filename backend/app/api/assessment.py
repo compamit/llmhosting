@@ -10,11 +10,13 @@ from starlette.responses import Response
 from starlette.concurrency import run_in_threadpool
 
 from app.api.evidence import authorize
-from app.assessment.engine import calculate, qualify
+from app.assessment.engine import calculate, compare_deployment_tracks, qualify
 from app.assessment.exports import FORMATS, render
+from app.assessment.hosting_policy import hosting_policy
+from app.assessment.lineage import build_lineage
 from app.assessment.models import ApprovalInput, AssessmentInput, BenchmarkImport, PriceImport, SaveAssessment
 from app.assessment.pricing import AzurePriceRequest, fetch_azure_price
-from app.assessment.proposals import collect_proposal
+from app.assessment.proposals import artifact_citations, collect_proposal
 from app.core.security import Role
 from app.evidence.graph_store import EnterpriseSizingGraph
 from app.evidence.knowledge import recommendation
@@ -64,6 +66,85 @@ async def get_assessment(workspace_id: UUID, version_id: UUID, request: Request)
         return view(await get_version(db, workspace_id, version_id))
 
 
+@router.get("/versions/{version_id}/cost-lineage")
+async def cost_lineage(workspace_id: UUID, version_id: UUID, request: Request):
+    async with request.app.state.db.connect() as db:
+        await authorize(request, db, workspace_id, Role.reader)
+        row = await get_version(db, workspace_id, version_id)
+        plan = row.dag_state.get("plan")
+        if not plan:
+            return None
+        approval = row.approval or {}
+        result = approval.get("checklist", {}).get("priced_result") or plan["result"]
+        config = plan["inputs"]
+        policy = await hosting_policy(db, workspace_id, row, config["mode"], config["region"])
+        price = None
+        if identifier := approval.get("price_snapshot_id"):
+            snapshot = await db.scalar(text("""
+                SELECT pricing_items FROM price_snapshots WHERE workspace_id = :wid AND id = :id
+            """), {"wid": workspace_id, "id": identifier})
+            if snapshot:
+                price = {**snapshot, "id": identifier}
+        trail = build_lineage(plan, result, price, policy)
+        if price is None and config["mode"] == "managed_api":
+            catalog = (await db.execute(text("""
+                SELECT price_source, observed_on FROM provider_skus
+                WHERE id = :id AND usd_input_per_million = :input AND usd_output_per_million = :output
+                  AND price_source IS NOT NULL AND observed_on IS NOT NULL
+            """), {"id": config["sku"], "input": config.get("input_usd_per_million"),
+                   "output": config.get("output_usd_per_million")})).mappings().one_or_none()
+            if catalog:
+                trail["cost"]["catalog_reference"] = dict(catalog)
+        return trail
+
+
+@router.get("/versions/{version_id}/deployment-comparison")
+async def deployment_comparison(workspace_id: UUID, version_id: UUID, request: Request):
+    async with request.app.state.db.connect() as db:
+        await authorize(request, db, workspace_id, Role.reader)
+        row = await get_version(db, workspace_id, version_id)
+        config = AssessmentInput.model_validate(plan_for(row)["inputs"])
+        managed_policy = await hosting_policy(db, workspace_id, row, "managed_api", config.region)
+        private_policy = await hosting_policy(db, workspace_id, row, "self_hosted", config.region)
+        private = (await db.execute(text("""
+            SELECT m.id AS model_id, m.context_tokens AS model_context, m.parameters_b,
+                   m.attention_layers, m.kv_heads, m.head_dimension, h.memory_gib AS gpu_memory_gib
+            FROM model_catalog m CROSS JOIN accelerator_catalog h
+            WHERE m.id = 'Qwen2.5-7B-Instruct' AND h.id = 'NVIDIA H100 SXM'
+        """))).mappings().one()
+        reference = (await db.execute(text("""
+            SELECT s.id, s.model_id, m.context_tokens, s.usd_input_per_million, s.usd_output_per_million
+            FROM provider_skus s JOIN model_catalog m ON m.id = s.model_id
+            WHERE s.deployment_mode = 'managed_api' AND lower(s.region) = lower(:region)
+            ORDER BY (s.id = :sku) DESC, s.id LIMIT 1
+        """), {"region": config.region, "sku": config.sku})).mappings().one_or_none()
+        reference = dict(reference) if reference else {}
+        if reference:
+            price = await db.scalar(text("""
+                SELECT pricing_items FROM price_snapshots
+                WHERE workspace_id = :workspace AND lower(region) = lower(:region)
+                  AND expires_at > now() AND pricing_items->>'sku' = :sku
+                ORDER BY fetched_at DESC LIMIT 1
+            """), {"workspace": workspace_id, "region": config.region, "sku": reference["id"]})
+            if price:
+                reference.update(usd_input_per_million=price.get("input_usd_per_million"),
+                                 usd_output_per_million=price.get("output_usd_per_million"))
+        if config.mode != "managed_api" and not reference:
+            reference = {"usd_input_per_million": config.input_usd_per_million,
+                         "usd_output_per_million": config.output_usd_per_million}
+    private = {**private, "parameters_b": float(private["parameters_b"]), "gpu_memory_gib": float(private["gpu_memory_gib"])}
+    comparison = compare_deployment_tracks(config, reference, private)
+    for item in comparison["options"]:
+        policy = private_policy if item["id"] == "sovereign" else managed_policy
+        if policy["violations"]:
+            item["blocker"] = policy["violations"][0]["message"]
+            item["policy_violations"] = policy["violations"]
+    if managed_policy["violations"] or private_policy["violations"]:
+        comparison["verdict"] = ("Review the hosting policy before comparing prices. "
+                                 "Only deployments that satisfy all cited restrictions are eligible.")
+    return comparison
+
+
 @router.get("/versions/{version_id}/workload-proposal")
 async def workload_proposal(workspace_id: UUID, version_id: UUID, request: Request):
     async with request.app.state.db.connect() as db:
@@ -91,6 +172,22 @@ async def workload_proposal(workspace_id: UUID, version_id: UUID, request: Reque
         if graph and graph.revision == row.evidence_revision:
             snapshot = row.dag_state.get("step3", {}).get("graph_recommendation", {})
             _, graph_proposal = recommendation(graph, row.dag_state, snapshot.get("source_review_limited", False))
+            ranges = graph_proposal["ranges"]
+            measured = graph_proposal["measured_work"]
+            references = {ref for value in ranges.values() for ref in value.get("source_cells", {})}
+            references.update(ref for observation in measured for ref in observation["source_ref_ids"])
+            if references:
+                async with request.app.state.db.connect() as db:
+                    await authorize(request, db, workspace_id, Role.reader)
+                    sources = await artifact_citations(db, workspace_id, row.id, references)
+                for value in ranges.values():
+                    if cells := value.get("source_cells"):
+                        value["sources"] = [
+                            {**sources[ref], "locator": {**sources[ref]["locator"], "cell": ", ".join(addresses)}}
+                            for ref, addresses in cells.items() if ref in sources
+                        ]
+                for observation in measured:
+                    observation["sources"] = [sources[ref] for ref in observation["source_ref_ids"] if ref in sources]
             proposal["graph_recommendation"] = graph_proposal
     return proposal
 
@@ -108,8 +205,9 @@ async def evidence_links(db, workspace_id, row, payload):
     if not payload.selected_proposals:
         return links
     proposal = await collect_proposal(db, workspace_id, row.dag_state, row.id)
-    choices = {option["id"]: (field, option)
-               for field in proposal["fields"] for option in field["options"]}
+    fields = [*proposal["fields"], *(field for bundle in proposal.get("observed_workloads", [])
+                                     for field in bundle["fields"])]
+    choices = {option["id"]: (field, option) for field in fields for option in field["options"]}
     paths = set()
     for identifier in payload.selected_proposals:
         if identifier not in choices:
@@ -125,6 +223,7 @@ async def evidence_links(db, workspace_id, row, payload):
             "label": field["label"], "units": field["units"], "sources": option["sources"],
             "suggested_value": option["value"], "value": effective,
             "status": "accepted" if effective == option["value"] else "overridden",
+            **{key: option[key] for key in ("basis", "workload", "workload_id", "time_basis_id") if key in option},
         }
     return links
 
@@ -144,6 +243,9 @@ async def save_assessment(workspace_id: UUID, version_id: UUID, request: Request
             raise HTTPException(409, "Fork the approved scenario before editing it")
         if row.dag_state.get("plan", {}).get("revision", 0) != payload.expected_revision:
             raise HTTPException(409, "The assessment changed. Reload before saving.")
+        policy = await hosting_policy(db, workspace_id, row, payload.inputs.mode, payload.inputs.region)
+        if policy["violations"]:
+            raise HTTPException(422, {"message": policy["violations"][0]["message"], "policy": policy})
         links = await evidence_links(db, workspace_id, row, payload)
         plan = {"inputs": payload.inputs.model_dump(), "result": result, "revision": payload.expected_revision + 1,
                 "workload_evidence": links}
@@ -245,8 +347,10 @@ async def evaluate(db, workspace_id, row, benchmark_id, price_snapshot_id, owner
     price = PriceImport.model_validate({**price_record.pricing_items, "expires_at": price_record.expires_at}) \
         if price_record and price_record.expires_at else None
     readiness = qualify(config, plan["result"], benchmark, price, owner)
+    policy = await hosting_policy(db, workspace_id, row, config.mode, config.region)
     return {
-        **readiness, "revision": plan["revision"],
+        **readiness, "revision": plan["revision"], "hosting_policy": policy,
+        "ready": readiness["ready"] and not policy["violations"] and not policy["pending"],
         "priced_result": calculate(config, price) if readiness["gates"]["current_price"] else None,
         "measurements": [item.model_dump() for item in benchmark.measurements] if benchmark else [],
     }
@@ -287,7 +391,8 @@ async def approve(workspace_id: UUID, version_id: UUID, request: Request, payloa
         if outcome["revision"] != payload.assessment_revision:
             raise HTTPException(409, "Assessment revision changed. Reload before approving.")
         if not outcome["ready"]:
-            raise HTTPException(422, {"message": "Approval is blocked", "gates": outcome["gates"]})
+            raise HTTPException(422, {"message": "Approval is blocked", "gates": outcome["gates"],
+                                      "hosting_policy": outcome["hosting_policy"]})
         record = await db.scalar(
             text("""INSERT INTO approval_events (workspace_id, version_id, benchmark_id, price_snapshot_id,
                             operational_owner_user_id, operational_owner_team, readiness_checklist, approved_by, notes)

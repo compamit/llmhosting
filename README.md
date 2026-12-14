@@ -55,7 +55,7 @@ docker compose up -d postgres
 
 PostgreSQL applies all SQL migrations on first initialization of a new Docker
 volume. On an existing volume use `local.ps1 start` to apply pending migrations,
-or apply migrations 002, 003 and 004 in order if they are missing.
+or apply migrations 002 through 005 in order if they are missing.
 
 ```powershell
 Get-Content -Raw backend/migrations/002_evidence_jobs.sql |
@@ -63,6 +63,8 @@ Get-Content -Raw backend/migrations/002_evidence_jobs.sql |
 Get-Content -Raw backend/migrations/003_okf_and_graph.sql |
   docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 Get-Content -Raw backend/migrations/004_knowledge_pipeline.sql |
+  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+Get-Content -Raw backend/migrations/005_model_catalog.sql |
   docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 ```
 
@@ -74,7 +76,9 @@ Use `NEO4J_USER=neo4j` and `NEO4J_URI=bolt://127.0.0.1:7687` with the
 host-run API. Use the hostname `neo4j` for clients on the Compose network.
 `local.ps1 start` starts the local Neo4j service when selected.
 
-The graph store holds a revisioned projection scoped by workspace and version.
+The local launcher enables Neo4j for a newly generated `.env`. Existing projects
+retain their configured backend. The graph store holds a revisioned projection
+scoped by workspace and version.
 Retrieval ranks lexical matches and supplied embeddings, then expands up to two
 hops within the same snapshot. Neo4j performs scoring and traversal in Cypher.
 The PostgreSQL provider ranks the scoped snapshot in the application. A fork copies completed evidence, its current
@@ -153,15 +157,48 @@ deployment supporting structured outputs. For a locally hosted unauthenticated
 endpoint, set the corresponding `KNOWLEDGE_LLM_AUTH` or `VISION_AUTH` to
 `none`. For an Azure OpenAI v1 endpoint, use its `/openai/v1` base and
 `api-key` authentication. Use model endpoints approved to process the evidence.
+With `LLM_PROVIDER=azure_openai`, the application uses the Azure deployment
+configured by `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT_NAME`, and
+`AZURE_OPENAI_API_KEY` for both enabled pipelines. A pipeline with its own
+explicit model configuration uses that configuration.
+
+Workspace administrators can permanently delete a workspace from the Workspaces
+hub. This removes its database records, local evidence files, and its projection
+in the configured graph backend. A failed cleanup leaves a **Retry deletion**
+action in the hub.
 
 Step 2 reports the active graph backend. PostgreSQL remains the default.
 To run Neo4j locally, configure `GRAPH_BACKEND=neo4j`,
 `NEO4J_URI=bolt://127.0.0.1:7687`, and `NEO4J_PASSWORD` before starting.
 
+New local environments created by `scripts/local.ps1 start` enable Neo4j.
+Existing environments retain their configured graph backend. PowerPoint slide
+text, tables, and embedded images now join PDF, Word, spreadsheet, and text
+sources in the same evidence pipeline. Large table blocks contribute numeric
+profiles across all detected rows and representative original source rows for
+the model. Original excerpts remain in the audit drawer.
+
+Structured evidence extraction accepts the OpenAI-compatible Chat Completions
+API. Set `KNOWLEDGE_LLM_RESPONSE=json_object` for compatible servers that
+support JSON mode and require the schema in the prompt. The server validates
+both response modes and checks citations against the supplied excerpts.
+
+The deployment comparison uses documented business volume, explicit routing
+assumptions, and planning rates or applicable snapshots. Regional availability,
+commercial rights, and production throughput require confirmation. GPU hardware
+specifications are sourced separately from cloud prices.
+
 Monthly ticket and support-headcount columns on data sheets can seed Step 3.
 Cited proposals use matching months, a 22-day and eight-hour working-month
 assumption, and one workflow turn per ticket. Token estimates still require
 representative workload evidence or user input.
+
+Step 3 also accepts labeled total-ticket bands. Put a total-ticket label under
+a metric or volume-dimension header, with either a monthly range cell or separate
+monthly low and high columns. Monthly totals retain their cell citations. Step 3
+derives average working-day, hourly, and per-second rates using the planning
+calendar. Headcount-based inputs need independently supported values. Rebuild
+knowledge in an existing draft to apply these rules to saved workbook rows.
 
 ## Dark Spatial Glassmorphism workspace
 
@@ -183,6 +220,18 @@ environment if FastAPI is listening elsewhere.
 
 Steps 1 and 2 provide solution intake, evidence uploads and progress, source
 navigation, citation excerpts, and scenario-scoped confirmations and overrides.
+
+Step 2 groups the current evidence into decision cards. Batch confirmation records
+an acknowledgement against the current evidence revision for eligible cited facts.
+Unconfirmed choices stay in **Needs your input**. Expand **Raw source snippets** to
+review original rows and OCR, or open a cited graph node to jump to its evidence.
+
+Step 5's model catalog contains starting candidates and list-price snapshots.
+Open-weight memory figures estimate BF16 weights before cache and runtime overhead.
+The catalog shows missing region availability and prices for confirmation. Selecting
+an entry fills a draft and leaves licensing and residency checks for the reviewer.
+The catalog sync route mirrors the curated PostgreSQL seed to Neo4j and does not
+perform live provider price discovery.
 Forking copies the selected scenario's reviewed values into the new version.
 Original source excerpts remain available next to overridden values.
 

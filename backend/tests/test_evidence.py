@@ -74,8 +74,33 @@ def test_reading_order_and_numeric_profiles():
     assert profile["headers"] == ["month", "tickets"]
     assert profile["row_count"] == 3
     assert profile["numeric_columns"] == [
-        {"column": 2, "numeric_count": 2, "sum": 20, "average": 10, "p95": 13, "max": 13},
+        {"column": 2, "numeric_count": 2, "sum": 20, "average": 10, "p95": 13, "min": 7, "max": 13},
     ]
+
+
+def test_sparse_stacked_tables_preserve_headers_and_numeric_bounds():
+    data = b"Operations report\n\nAPI path,Daily requests\n/orders,\"1,200\"\n\nMonth,Invoices\nJune,210\nJuly,340\n"
+    first, second = profile_tables(extract(".csv", data))
+    assert (first["header_row"], second["header_row"], second["last_row"]) == (3, 6, 8)
+    assert first["numeric_columns"][0]["sum"] == 1200
+    assert second["numeric_columns"][0]["max"] == 340
+
+
+def test_powerpoint_reads_slide_order():
+    import zipfile
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as deck:
+        deck.writestr("ppt/presentation.xml", """<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId r:id="r2"/>
+          <p:sldId r:id="r1"/></p:sldIdLst></p:presentation>""")
+        deck.writestr("ppt/_rels/presentation.xml.rels", """<Relationships>
+          <Relationship Id="r1" Target="slides/slide1.xml"/><Relationship Id="r2" Target="slides/slide2.xml"/></Relationships>""")
+        for number, content in [(1, "12,000 invoices per month"), (2, "Architecture review")]:
+            deck.writestr(f"ppt/slides/slide{number}.xml", f"""<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+              xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:sp><p:txBody><a:p><a:r>
+              <a:t>{content}</a:t></a:r></a:p></p:txBody></p:sp></p:sld>""")
+    refs = extract(".pptx", stream.getvalue())
+    assert [(item.locator["slide"], item.quote) for item in refs] == [(1, "Architecture review"), (2, "12,000 invoices per month")]
 
 
 def test_upload_worker_retry_sse_reconnect_and_isolation(tmp_path):

@@ -13,6 +13,9 @@ services:
       - ./backend/migrations/002_evidence_jobs.sql:/docker-entrypoint-initdb.d/002_evidence_jobs.sql:ro
       - ./backend/migrations/003_okf_and_graph.sql:/docker-entrypoint-initdb.d/003_okf_and_graph.sql:ro
       - ./backend/migrations/004_knowledge_pipeline.sql:/docker-entrypoint-initdb.d/004_knowledge_pipeline.sql:ro
+      - ./backend/migrations/005_model_catalog.sql:/docker-entrypoint-initdb.d/005_model_catalog.sql:ro
+      - ./backend/migrations/006_workspace_deletion.sql:/docker-entrypoint-initdb.d/006_workspace_deletion.sql:ro
+      - ./backend/migrations/007_sizing_catalog.sql:/docker-entrypoint-initdb.d/007_sizing_catalog.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
@@ -24,21 +27,21 @@ services:
     profiles: [graph]
     environment:
       NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD:-}"
-      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 256m
     ports:
       - "127.0.0.1:${NEO4J_HTTP_PORT:-7474}:7474"
       - "127.0.0.1:${NEO4J_BOLT_PORT:-7687}:7687"
     volumes:
       - neo4j_data:/data
-      - neo4j_plugins:/plugins
     healthcheck:
-      test: ["CMD-SHELL", "test -n \"$${NEO4J_AUTH#*/}\" && cypher-shell -a bolt://localhost:7687 -u neo4j -p \"$${NEO4J_AUTH#*/}\" 'RETURN 1' >/dev/null"]
-      interval: 10s
-      timeout: 8s
+      test: ["CMD-SHELL", "test -n \"$${NEO4J_AUTH#*/}\" && cypher-shell -a bolt://127.0.0.1:7687 -u neo4j -p \"$${NEO4J_AUTH#*/}\" 'RETURN 1' >/dev/null"]
+      interval: 12s
+      timeout: 15s
       retries: 15
       start_period: 45s
 
 volumes:
   postgres_data:
   neo4j_data:
-  neo4j_plugins:
