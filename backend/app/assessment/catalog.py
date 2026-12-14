@@ -17,9 +17,10 @@ async def catalog_rows(db, mode=None, region=None, min_context=1, query=""):
     rows = (await db.execute(text("""
         SELECT m.id AS model_id, m.publisher, m.tier, m.license, m.context_tokens, m.parameters_b, m.source_url,
                m.weight_access, m.commercial_terms, m.active_params_b, m.attention_layers, m.kv_heads,
-               m.head_dimension, m.architecture_source, s.lifecycle,
+               m.head_dimension, m.attention_type, m.d_kv_latent, m.d_rope, m.architecture_source, m.serving_role, s.lifecycle,
                s.id AS sku, s.provider, s.deployment_mode, s.region, s.billing_model,
-               s.usd_input_per_million, s.usd_output_per_million, s.observed_on, s.price_source
+               s.usd_input_per_million, s.usd_output_per_million, s.observed_on, s.price_source,
+               s.processing_tier, s.usd_cache_read_per_million, s.usd_cache_write_per_million
         FROM model_catalog m JOIN provider_skus s ON s.model_id = m.id
         WHERE (CAST(:mode AS text) IS NULL OR s.deployment_mode = :mode)
           AND (CAST(:region AS text) IS NULL OR lower(s.region) = lower(:region))
@@ -57,6 +58,15 @@ async def accelerators(request: Request):
 
 class SyncRequest(BaseModel):
     workspace_id: UUID
+
+
+@router.get("/accelerator-skus")
+async def accelerator_skus(request: Request):
+    async with request.app.state.db.connect() as db:
+        return [dict(row) for row in (await db.execute(text("""
+            SELECT s.*, a.memory_gib FROM accelerator_sku_catalog s
+            JOIN accelerator_catalog a ON s.accelerator_id = a.id ORDER BY s.provider, s.id
+        """))).mappings()]
 
 
 @router.post("/sync")

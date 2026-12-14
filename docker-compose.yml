@@ -16,6 +16,7 @@ services:
       - ./backend/migrations/005_model_catalog.sql:/docker-entrypoint-initdb.d/005_model_catalog.sql:ro
       - ./backend/migrations/006_workspace_deletion.sql:/docker-entrypoint-initdb.d/006_workspace_deletion.sql:ro
       - ./backend/migrations/007_sizing_catalog.sql:/docker-entrypoint-initdb.d/007_sizing_catalog.sql:ro
+      - ./backend/migrations/008_rightsizing_catalog.sql:/docker-entrypoint-initdb.d/008_rightsizing_catalog.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s

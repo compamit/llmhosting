@@ -1,11 +1,11 @@
 from datetime import datetime, timezone
 from math import ceil
 
-from app.assessment.models import AssessmentInput, BenchmarkImport, DemandCase, PriceImport
+from app.assessment.estate import calculate_estate
+from app.assessment.models import CASE_ORDER, AssessmentInput, BenchmarkImport, DemandCase, PriceImport
 
 
 GIB = 1024**3
-CASE_ORDER = ("low", "expected", "peak")
 DEPLOYMENT_FIELDS = ("model_id", "runtime", "precision", "sku", "provider", "region")
 
 
@@ -24,12 +24,36 @@ def demand(case: DemandCase) -> dict:
         "name": case.name, "turns_per_second": turns, "calls_per_second": calls,
         "burst_calls_per_second": burst_calls,
         "mean_in_flight": calls * service_seconds,
+        "burst_mean_in_flight": burst_calls * service_seconds,
         "burst_in_flight": ceil(burst_calls * service_seconds),
         "input_tokens": input_tokens, "output_tokens": case.generation_tokens,
+        "uncached_input_tokens": input_tokens * (1 - (case.prompt_cache_read_fraction + case.prompt_cache_write_fraction)),
+        "cache_read_tokens": input_tokens * case.prompt_cache_read_fraction,
+        "cache_write_tokens": input_tokens * case.prompt_cache_write_fraction,
         "context_tokens": input_tokens + case.generation_tokens,
         "requests_per_minute": ceil(burst_calls * 60),
         "tokens_per_minute": ceil(burst_calls * (input_tokens + case.generation_tokens) * 60),
     }
+
+
+def cache_bytes_per_token(config: AssessmentInput) -> int:
+    if config.attention_type == "mla" and config.attention_layers and config.d_kv_latent and config.d_rope:
+        return config.attention_layers * (config.d_kv_latent + config.d_rope) * config.kv_element_bytes
+    if config.attention_type != "mla" and config.attention_layers and config.kv_heads and config.head_dimension:
+        return 2 * config.attention_layers * config.kv_heads * config.head_dimension * config.kv_element_bytes
+    return config.kv_bytes_per_token
+
+
+def api_token_cost(profile: dict, rates: AssessmentInput | PriceImport) -> float | None:
+    meters = (
+        (profile.get("uncached_input_tokens", profile["input_tokens"]), rates.input_usd_per_million),
+        (profile["output_tokens"], rates.output_usd_per_million),
+        (profile.get("cache_read_tokens", 0), rates.cache_read_usd_per_million),
+        (profile.get("cache_write_tokens", 0), rates.cache_write_usd_per_million),
+    )
+    if any(tokens > 0 and rate is None for tokens, rate in meters):
+        return None
+    return sum(tokens * rate for tokens, rate in meters if rate is not None) / 1e6
 
 
 def calculate(config: AssessmentInput, price: PriceImport | None = None) -> dict:
@@ -40,8 +64,8 @@ def calculate(config: AssessmentInput, price: PriceImport | None = None) -> dict
         raise ValueError("Input context and generation reserve exceed the model context limit")
 
     unit_capacity = config.estimated_calls_per_replica_second
-    kv_bytes = (2 * config.attention_layers * config.kv_heads * config.head_dimension * config.kv_element_bytes
-                if config.attention_layers and config.kv_heads and config.head_dimension else config.kv_bytes_per_token)
+    kv_bytes = cache_bytes_per_token(config)
+    weights_gib = config.parameters_b * 1e9 * config.weight_bits / 8 / GIB
     for case in profiles:
         active = max(1, ceil(case["burst_calls_per_second"] / unit_capacity))
         if config.sequence_slots_per_replica is not None:
@@ -54,7 +78,6 @@ def calculate(config: AssessmentInput, price: PriceImport | None = None) -> dict
         else:
             per_replica_context = ceil(case["burst_in_flight"] / active) * case["context_tokens"]
             kv_gib = per_replica_context * kv_bytes / GIB
-            weights_gib = config.parameters_b * 1e9 * config.weight_bits / 8 * config.weight_overhead_factor / GIB
             needed = kv_gib + weights_gib + config.runtime_gib
             count = next((n for n in (1, 2, 4, 8)
                           if needed <= n * config.gpu_memory_gib * (1 - config.headroom_fraction)), None)
@@ -63,6 +86,8 @@ def calculate(config: AssessmentInput, price: PriceImport | None = None) -> dict
             result.update(
                 gpus_per_replica=count, total_gpus=count * planned,
                 weights_gib=round(weights_gib, 3), kv_cache_gib=round(kv_gib, 3),
+                runtime_gib=config.runtime_gib, usable_vram_gib=round(count * config.gpu_memory_gib * (1 - config.headroom_fraction), 3),
+                kv_bytes_per_token=kv_bytes, concurrent_sequences_per_replica=ceil(case["burst_in_flight"] / active),
                 planned_host_vcpu=ceil(case["burst_calls_per_second"] * config.cpu_seconds_per_call / 0.7),
                 planned_host_ram_gib=round(planned * config.ram_gib_per_replica, 3),
             )
@@ -74,6 +99,24 @@ def calculate(config: AssessmentInput, price: PriceImport | None = None) -> dict
         for key in ("active_replicas", "planned_replicas", "gpus_per_replica")
     }
     sizing["total_gpus"] = sizing["planned_replicas"] * sizing["gpus_per_replica"]
+    if config.mode != "managed_api":
+        count = sizing["gpus_per_replica"]
+        usable = count * config.gpu_memory_gib * (1 - config.headroom_fraction)
+        active_params = (config.active_params_b or config.parameters_b) * 1e9
+        for case in profiles:
+            infra = case["infrastructure"]
+            token_memory = case["context_tokens"] * kv_bytes / GIB
+            infra["usable_vram_gib"] = round(usable, 3)
+            infra["memory_sequence_slots"] = max(0, int((usable - weights_gib - config.runtime_gib) / token_memory)) if token_memory else None
+            if config.gpu_bandwidth_gbps is not None and config.bandwidth_efficiency is not None:
+                bandwidth = config.gpu_bandwidth_gbps * 1e9 * count * config.bandwidth_efficiency
+                active_weight_bytes = active_params * config.weight_bits / 8
+                infra["decode_weight_bandwidth_tps"] = round(bandwidth / active_weight_bytes, 2)
+            if config.gpu_prefill_tflops is not None and config.compute_efficiency is not None:
+                compute = config.gpu_prefill_tflops * 1e12 * count * config.compute_efficiency
+                ttft = 1000 * 2 * active_params * case["input_tokens"] / compute
+                infra["prefill_compute_ms"] = round(ttft, 3)
+                infra["compute_bottleneck"] = ttft > config.ttft_slo_ms
     billing_unit = price.gpus_per_billing_unit if price else 1
     sizing["billed_gpus"] = (
         ceil(sizing["gpus_per_replica"] / billing_unit) * billing_unit * sizing["planned_replicas"]
@@ -85,9 +128,9 @@ def calculate(config: AssessmentInput, price: PriceImport | None = None) -> dict
         rates = price or config
         compute = None
         if config.mode == "managed_api":
-            if rates.input_usd_per_million is not None and rates.output_usd_per_million is not None:
-                compute = calls_monthly * (case["input_tokens"] * rates.input_usd_per_million +
-                                          case["output_tokens"] * rates.output_usd_per_million) / 1e6
+            unit_cost = api_token_cost(case, rates)
+            if unit_cost is not None:
+                compute = calls_monthly * unit_cost
         elif price and price.one_year_reservation_usd_per_vm is not None:
             compute = sizing["billed_gpus"] / billing_unit * price.one_year_reservation_usd_per_vm / 12
         elif rates.gpu_usd_per_hour is not None:
@@ -113,10 +156,12 @@ def calculate(config: AssessmentInput, price: PriceImport | None = None) -> dict
         "monthly_cost_range_usd": [min(prices), max(prices)] if prices else None,
         "basis": "estimated",
         "price_basis": "snapshot" if price else "planning_input",
+        **({"estate": calculate_estate(config.estate, demand, GIB)} if config.estate else {}),
         "assumptions": [
             "Demand cases are scenario bounds. Peak concurrency is arrival rate × service time, rounded up.",
             "All cost cases use peak-provisioned capacity. Whole VM billing is rounded up per replica where applicable.",
             "Managed API capacity uses planning units. Provider quotas and billed token tiers need confirmation.",
+            "GPU compute and bandwidth estimates exclude scheduling, attention overhead, and interconnect time. Calibrate against measurements.",
         ],
     }
 
@@ -135,18 +180,21 @@ def compare_deployment_tracks(config: AssessmentInput, regional_api: dict | None
         "model_id": config.model_id if configured_api else regional_api.get("model_id", "Regional model API"),
         "input_usd_per_million": config.input_usd_per_million if configured_api else rate("usd_input_per_million", None),
         "output_usd_per_million": config.output_usd_per_million if configured_api else rate("usd_output_per_million", None),
+        "cache_read_usd_per_million": config.cache_read_usd_per_million if configured_api else rate("usd_cache_read_per_million", None),
+        "cache_write_usd_per_million": config.cache_write_usd_per_million if configured_api else rate("usd_cache_write_per_million", None),
         "model_context": config.model_context if configured_api else regional_api.get("context_tokens", config.model_context),
     })
     fallback = config.mode == "managed_api"
     private = config.model_copy(update={
-        "mode": "self_hosted", "weight_overhead_factor": 1.12,
+        "mode": "self_hosted",
+        **({"active_params_b": None, "gpu_bandwidth_gbps": None, "gpu_prefill_tflops": None} if fallback else {}),
         **(private_model if fallback else {}),
     })
 
     def scaled(track, fraction):
         return track.model_copy(update={"cases": [
             case.model_copy(update={"calls_per_turn": case.calls_per_turn * fraction}) for case in track.cases
-        ], "components": [], "one_time_usd": 0})
+        ], "components": [], "one_time_usd": 0, "estate": None})
 
     def option(code, title, legs, dependencies):
         try:
@@ -198,7 +246,7 @@ def qualify(config, result, benchmark: BenchmarkImport | None, price: PriceImpor
     target_context = max(case["context_tokens"] for case in result["cases"])
     target_calls = peak["burst_calls_per_second"]
     target_concurrency = max(case["burst_in_flight"] for case in result["cases"])
-    compatible = bool(benchmark and config.availability_confirmed and config.data_policy_confirmed
+    compatible = bool(benchmark and not config.estate and config.availability_confirmed and config.data_policy_confirmed
                       and all(getattr(benchmark, key) == getattr(config, key) for key in DEPLOYMENT_FIELDS)
                       and benchmark.tested_replicas == sizing["planned_replicas"]
                       and benchmark.gpus_per_replica == sizing["gpus_per_replica"])
@@ -222,7 +270,7 @@ def qualify(config, result, benchmark: BenchmarkImport | None, price: PriceImpor
     price_valid = bool(
         price and price.expires_at.tzinfo and price.expires_at > now
         and (price.provider, price.region, price.sku) == (config.provider, config.region, config.sku)
-        and ((price.input_usd_per_million is not None and price.output_usd_per_million is not None)
+        and (all(api_token_cost(case, price) is not None for case in result["cases"])
              if config.mode == "managed_api" else price.gpu_usd_per_hour is not None)
     )
     gates = {
@@ -235,4 +283,23 @@ def qualify(config, result, benchmark: BenchmarkImport | None, price: PriceImpor
         "current_price": price_valid,
         "operational_owner": owner,
     }
-    return {"gates": gates, "scenarios": conditions, "ready": all(gates.values())}
+    scorecards = {}
+    for item in benchmark.measurements if benchmark else []:
+        goodput_comparable = (item.goodput_calls_per_second is not None and item.goodput_ttft_ms is not None
+                              and item.goodput_ttft_ms <= config.ttft_slo_ms and item.goodput_tpot_ms is not None
+                              and item.goodput_tpot_ms <= config.tpot_slo_ms)
+        checks = {
+            "ttft": item.p95_ttft_ms <= config.ttft_slo_ms,
+            "tpot_or_itl": item.p95_tpot_ms <= config.tpot_slo_ms,
+            "output_throughput": (item.output_tokens_per_second >= target_calls * peak["output_tokens"]
+                                  if item.output_tokens_per_second is not None else None),
+            "goodput": item.goodput_calls_per_second >= target_calls if goodput_comparable else None,
+            "errors": not item.oom_errors and item.error_rate <= .01,
+        }
+        scorecards[item.scenario] = {"checks": checks, "grade": "C" if not conditions[item.scenario]
+                                     or False in checks.values() else "B" if None in checks.values() else "A"}
+    needed = {"steady", "burst", "failover"} | ({"cold_start"} if config.mode == "managed_endpoint" else set())
+    grade = (max(card["grade"] for card in scorecards.values())
+             if needed <= scorecards.keys() and scorecards else "C" if scorecards else None)
+    return {"gates": gates, "scenarios": conditions, "ready": all(gates.values()),
+            "benchmark_grade": grade, "benchmark_scorecards": scorecards}

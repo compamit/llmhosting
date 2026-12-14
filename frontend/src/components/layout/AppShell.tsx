@@ -5,6 +5,7 @@ import { Bell, Box as Cube, ChartNoAxesCombined, GitFork, LayoutGrid, Menu as Me
 import { artifactPath, describeError, gql, request } from '../../api';
 import type { Artifact, Version, Workspace } from '../../api';
 import type { Assessment, Readiness } from '../../assessmentModel';
+import { PlinthStepper } from './PlinthStepper';
 
 export const steps = ['Solution Intake & Evidence', 'Evidence & Citations', 'Workload & Demand',
   'Constraints & SLOs', 'Model Stack & Routing', 'Pipeline & Infra Sizing',
@@ -136,7 +137,10 @@ export function AppShell({ workspace, versions, version, route, go, select, fork
       {nav('team', 'Team RBAC', <b className="step-index">◎</b>)}
       {nav('step8', 'Export Proposal', <b className="step-index">↓</b>)}
     </nav></aside>
-    <main className="project-main" id="main">{error && <p role="alert">{error}</p>}{children}</main>
+    <main className="project-main" id="main">
+      <PlinthStepper route={route} go={go} />
+      {error && <p role="alert">{error}</p>}{children}
+    </main>
     <Drawer anchor="right" open={jobsOpen} onClose={() => showJobs(false)}
       slotProps={{ paper: { sx: { width: 'min(420px, 100vw)', p: 3, bgcolor: 'var(--chrome)',
         backdropFilter: 'var(--glass-blur)' } } }}>

@@ -5,11 +5,13 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, HTTPException, Request
 from neo4j.exceptions import ServiceUnavailable, SessionExpired, TransientError
+from pydantic import ValidationError
 from sqlalchemy import text
 from starlette.responses import Response
 from starlette.concurrency import run_in_threadpool
 
 from app.api.evidence import authorize
+from app.assessment.benchmarks import VendorBenchmark, normalize_benchmark
 from app.assessment.engine import calculate, compare_deployment_tracks, qualify
 from app.assessment.exports import FORMATS, render
 from app.assessment.hosting_policy import hosting_policy
@@ -108,12 +110,14 @@ async def deployment_comparison(workspace_id: UUID, version_id: UUID, request: R
         private_policy = await hosting_policy(db, workspace_id, row, "self_hosted", config.region)
         private = (await db.execute(text("""
             SELECT m.id AS model_id, m.context_tokens AS model_context, m.parameters_b,
-                   m.attention_layers, m.kv_heads, m.head_dimension, h.memory_gib AS gpu_memory_gib
+                   m.attention_layers, m.kv_heads, m.head_dimension, m.attention_type, m.d_kv_latent,
+                   m.d_rope, h.memory_gib AS gpu_memory_gib
             FROM model_catalog m CROSS JOIN accelerator_catalog h
             WHERE m.id = 'Qwen2.5-7B-Instruct' AND h.id = 'NVIDIA H100 SXM'
         """))).mappings().one()
         reference = (await db.execute(text("""
-            SELECT s.id, s.model_id, m.context_tokens, s.usd_input_per_million, s.usd_output_per_million
+            SELECT s.id, s.model_id, m.context_tokens, s.usd_input_per_million, s.usd_output_per_million,
+                   s.usd_cache_read_per_million, s.usd_cache_write_per_million
             FROM provider_skus s JOIN model_catalog m ON m.id = s.model_id
             WHERE s.deployment_mode = 'managed_api' AND lower(s.region) = lower(:region)
             ORDER BY (s.id = :sku) DESC, s.id LIMIT 1
@@ -128,10 +132,14 @@ async def deployment_comparison(workspace_id: UUID, version_id: UUID, request: R
             """), {"workspace": workspace_id, "region": config.region, "sku": reference["id"]})
             if price:
                 reference.update(usd_input_per_million=price.get("input_usd_per_million"),
-                                 usd_output_per_million=price.get("output_usd_per_million"))
+                                 usd_output_per_million=price.get("output_usd_per_million"),
+                                 usd_cache_read_per_million=price.get("cache_read_usd_per_million"),
+                                 usd_cache_write_per_million=price.get("cache_write_usd_per_million"))
         if config.mode != "managed_api" and not reference:
             reference = {"usd_input_per_million": config.input_usd_per_million,
-                         "usd_output_per_million": config.output_usd_per_million}
+                         "usd_output_per_million": config.output_usd_per_million,
+                         "usd_cache_read_per_million": config.cache_read_usd_per_million,
+                         "usd_cache_write_per_million": config.cache_write_usd_per_million}
     private = {**private, "parameters_b": float(private["parameters_b"]), "gpu_memory_gib": float(private["gpu_memory_gib"])}
     comparison = compare_deployment_tracks(config, reference, private)
     for item in comparison["options"]:
@@ -228,6 +236,29 @@ async def evidence_links(db, workspace_id, row, payload):
     return links
 
 
+async def attach_estate_evidence(db, workspace_id, row, config, result):
+    if not config.estate or not any(item.observed_bundle_id for item in config.estate.workloads):
+        return
+    proposal = await collect_proposal(db, workspace_id, row.dag_state, row.id)
+    bundles = {item["id"]: item for item in proposal.get("observed_workloads", [])}
+    for workload, output in zip(config.estate.workloads, result["estate"]["workloads"], strict=True):
+        if not workload.observed_bundle_id:
+            continue
+        bundle = bundles.get(workload.observed_bundle_id)
+        if not bundle:
+            raise HTTPException(409, "Estate volume evidence changed. Refresh the proposal and select the volume again.")
+        cases = {case.name: case for case in workload.cases}
+        output["evidence"] = {}
+        for field in bundle["fields"]:
+            scenario, key = field["path"].split(".", 1)
+            option = field["options"][0]
+            effective = getattr(cases[scenario], key)
+            output["evidence"][field["path"]] = {
+                "label": field["label"], "suggested_value": option["value"], "value": effective,
+                "status": "accepted" if effective == option["value"] else "overridden", "sources": option["sources"],
+            }
+
+
 @router.post("/versions/{version_id}/assessment")
 async def save_assessment(workspace_id: UUID, version_id: UUID, request: Request, payload: SaveAssessment):
     try:
@@ -247,6 +278,7 @@ async def save_assessment(workspace_id: UUID, version_id: UUID, request: Request
         if policy["violations"]:
             raise HTTPException(422, {"message": policy["violations"][0]["message"], "policy": policy})
         links = await evidence_links(db, workspace_id, row, payload)
+        await attach_estate_evidence(db, workspace_id, row, payload.inputs, result)
         plan = {"inputs": payload.inputs.model_dump(), "result": result, "revision": payload.expected_revision + 1,
                 "workload_evidence": links}
         row.dag_state["plan"] = plan
@@ -282,6 +314,19 @@ async def import_benchmark(workspace_id: UUID, request: Request, payload: Benchm
              "metrics": payload.model_dump_json(), "actor": actor},
         )
         return {"id": record}
+
+
+@router.post("/benchmarks/vendor", status_code=201)
+async def import_vendor_benchmark(workspace_id: UUID, request: Request, payload: VendorBenchmark):
+    async with request.app.state.db.connect() as db:
+        await authorize(request, db, workspace_id, Role.contributor)
+    try:
+        benchmark = normalize_benchmark(payload)
+    except ValidationError as error:
+        raise HTTPException(422, error.errors(include_input=False, include_context=False)) from None
+    except (ValueError, TypeError, OverflowError) as error:
+        raise HTTPException(422, f"Invalid benchmark artifact. {error}") from None
+    return await import_benchmark(workspace_id, request, benchmark)
 
 
 @router.get("/price-snapshots")
@@ -348,10 +393,13 @@ async def evaluate(db, workspace_id, row, benchmark_id, price_snapshot_id, owner
         if price_record and price_record.expires_at else None
     readiness = qualify(config, plan["result"], benchmark, price, owner)
     policy = await hosting_policy(db, workspace_id, row, config.mode, config.region)
+    priced = calculate(config, price) if readiness["gates"]["current_price"] else None
+    if priced and config.estate and "estate" in plan["result"]:
+        priced["estate"] = plan["result"]["estate"]
     return {
         **readiness, "revision": plan["revision"], "hosting_policy": policy,
         "ready": readiness["ready"] and not policy["violations"] and not policy["pending"],
-        "priced_result": calculate(config, price) if readiness["gates"]["current_price"] else None,
+        "priced_result": priced,
         "measurements": [item.model_dump() for item in benchmark.measurements] if benchmark else [],
     }
 
@@ -443,6 +491,37 @@ def report(row, preliminary_priced_result=None) -> list[str]:
               f"- GPUs per replica: {sizing['gpus_per_replica']}; total GPUs: {sizing['total_gpus']}"]
     lines += [f"- {cell(item['name'])}: {item['quantity']} {cell(item['unit'])} × USD {item['monthly_usd']}/month"
               for item in result["components"]]
+    if estate := result.get("estate"):
+        lines += ["", "### Multi-workload estate", "",
+                  "Preliminary estate estimate based on shared pool assumptions and separately priced platform services.",
+                  "", "| Peak pool | Nodes | GPUs | Monthly USD |", "|---|---:|---:|---:|"]
+        for pool in estate["cases"]["peak"]:
+            lines.append(f"| {cell(pool['pool'])} | {pool['nodes']} | {pool['gpus']} | {cell(pool['monthly_usd'])} |")
+        platform = estate["platform"]
+        lines += ["", f"Platform footprint · {platform['vcpu']} vCPU · {platform['ram_gib']} GiB RAM · "
+                  f"{platform['block_tib']} TiB block · {platform['object_tib']} TiB object.",
+                  f"Combined peak monthly estimate (USD) {cell(estate['peak_combined_monthly_usd'])}.",
+                  f"Incremental GPU cost per additional user per month (USD) {cell(estate['marginal_gpu_usd_per_user'])}."]
+        for workload in estate["workloads"]:
+            ranges = " / ".join(f"{item['burst_calls_per_second']:.3f}" for item in workload["profiles"])
+            lines.append(f"- {cell(workload['name'])} · low / expected / peak calls/s {ranges} · "
+                         f"{cell(workload['citation'] or 'Planning assumption')}")
+            for path, evidence in workload.get("evidence", {}).items():
+                sources = ", ".join(f"{cell(source['file_name'])} ({cell(source['locator'])})"
+                                    for source in evidence["sources"])
+                lines.append(f"  - {cell(path)} · {cell(evidence['value'])} ({evidence['status']}) · {sources}")
+        for step in estate["capacity_steps"]:
+            additions = ", ".join(f"{cell(pool)} +{count}" for pool, count in step["nodes_added"].items())
+            lines.append(f"- {step['users']} active users · {additions} · monthly USD {cell(step['monthly_usd'])}")
+        for option in estate["topologies"]:
+            lines.append(f"- {option['kind'].replace('_', ' ')} · {option['status']} · annual USD {cell(option['annual_usd'])}")
+            lines.extend(f"  - {cell(site['region'])} · {site['status']} · {cell(site['policy_source'] or 'Review pending')}"
+                         for site in option["sites"])
+        if economics := estate["cloud_vs_kit"]:
+            end = economics["series"][-1]
+            month = economics["kit_payback_month"]
+            lines.append(f"- Kit payback {'beyond 36 months' if month is None else f'month {month}'} · "
+                         f"36-month cloud USD {end['cloud_usd']} · kit USD {end['kit_usd']}")
     lines += ["", "### Operations and assumptions", "",
               "- Re-evaluate after workload, runtime, or price changes. Validate burst and failure capacity at the selected SLOs.",
               f"- Price basis: {result['price_basis']}"]

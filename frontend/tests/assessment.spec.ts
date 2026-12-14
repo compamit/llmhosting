@@ -25,6 +25,9 @@ test('keyboard intake, evidence review, and independent scenario fork', async ({
   );
   await page.getByRole('button', { name: 'Create workspace' }).press('Enter');
   await expect(page.getByRole('heading', { name: '1. Solution Intake & Evidence' })).toBeVisible();
+  const stages = page.getByRole('navigation', { name: 'Right-sizing stages' });
+  await expect(stages.getByRole('button')).toHaveCount(5);
+  await expect(stages.getByRole('button', { name: 'Intake & evidence' })).toHaveAttribute('aria-current', 'step');
   await page.getByRole('button', { name: 'Rename workspace' }).press('Enter');
   await page.getByRole('textbox', { name: 'Workspace name' }).fill('Evidence review test');
   await page.getByRole('textbox', { name: 'Workspace name' }).press('Enter');

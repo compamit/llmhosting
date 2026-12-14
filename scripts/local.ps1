@@ -223,6 +223,13 @@ function Initialize-Schema {
             & docker.exe @Compose @psql
         if ($LASTEXITCODE -ne 0) { throw 'The sizing catalog migration failed.' }
     }
+    $rightsizingStatus = "SELECT to_regclass('public.accelerator_sku_catalog') IS NOT NULL;" | & docker.exe @Compose @psql
+    if ($LASTEXITCODE -ne 0) { throw 'Could not check the right-sizing catalog schema.' }
+    if ($rightsizingStatus -ne 't') {
+        Get-Content -Raw -LiteralPath (Join-Path $Backend 'migrations/008_rightsizing_catalog.sql') |
+            & docker.exe @Compose @psql
+        if ($LASTEXITCODE -ne 0) { throw 'The right-sizing catalog migration failed.' }
+    }
 }
 
 function Start-Backend {
@@ -356,7 +363,14 @@ function Test-LocalStack {
             Invoke-Native $Python @('-B', (Join-Path $Backend 'tests/visual_fixtures.py'), $testSettings.ARCHITECT_OCR_FIXTURES)
             Push-Location $Frontend
             try { Invoke-Native 'npm.cmd' @('run', 'build') } finally { Pop-Location }
-            Start-Backend $testApi $logs
+            if ($TestNeo4j) {
+                With-ProcessEnvironment @{
+                    GRAPH_BACKEND = 'neo4j'; NEO4J_URI = $testSettings.TEST_NEO4J_URI
+                    NEO4J_USER = 'neo4j'; NEO4J_DATABASE = 'neo4j'
+                } { Start-Backend $testApi $logs }
+            } else {
+                Start-Backend $testApi $logs
+            }
             Push-Location $Frontend
             # A single evidence worker services the disposable browser stack.
             try { Invoke-Native 'npm.cmd' @('run', 'test:e2e', '--', '--workers=1') } finally { Pop-Location }

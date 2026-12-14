@@ -23,8 +23,12 @@ test('review decision cards, inspect a graph citation, and select a model', asyn
   await confirm.click();
   await expect(confirm).toBeDisabled();
   await page.getByRole('button', { name: 'Visualize knowledge graph' }).click();
-  await expect(page.locator('.react-flow__node').filter({ hasText: 'Invoice processing' })).toBeVisible();
-  await page.locator('.react-flow__node').filter({ hasText: 'Monthly intake volume' }).click();
+  const graph = page.getByRole('region', { name: 'Knowledge graph' });
+  const concepts = graph.getByRole('combobox', { name: 'Inspect graph concept' });
+  await expect(concepts.locator('option').filter({ hasText: 'Invoice processing' })).toHaveCount(1);
+  await graph.getByRole('button', { name: 'Zoom in' }).press('Enter');
+  await graph.getByRole('button', { name: 'Reset graph view' }).press('Enter');
+  await concepts.selectOption({ label: 'Monthly intake volume' });
   await expect(page.getByRole('heading', { name: 'Citation & snippet' })).toBeVisible();
   await expect(page.locator('.inspector pre')).toContainText('Monthly ticket volume: 30000');
   await page.getByRole('button', { name: '5. Model Stack & Routing' }).click();
@@ -55,4 +59,26 @@ test('review decision cards, inspect a graph citation, and select a model', asyn
   const expectedCase = lineage.locator('details[open]');
   await expect(expectedCase.getByText('Observation window: 176 hours', { exact: true })).toBeVisible();
   await expect(expectedCase.getByText('30,000–35,000 invoices per month', { exact: true })).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  await expect(lineage).toBeHidden();
+  await page.getByRole('navigation', { name: 'Right-sizing stages' }).getByRole('button', { name: 'Demand & service levels' }).press('Enter');
+  await page.getByRole('button', { name: 'Enable estate planning' }).click();
+  await page.getByRole('button', { name: 'Propose from evidence' }).click();
+  await page.locator('.metric-row').filter({ hasText: '30,000–35,000 invoices/month' })
+    .getByRole('button', { name: 'Add cited volume to estate' }).click();
+  await page.getByRole('button', { name: 'Calculate and save scenario' }).click();
+  await expect(page.getByRole('heading', { name: 'Workload estate demand' })).toBeVisible();
+  await page.getByText('View linked sources', { exact: true }).click();
+  await expect(page.getByText('30,000–35,000 invoices per month', { exact: true }).first()).toBeVisible();
+  await page.getByRole('button', { name: '5. Model Stack & Routing' }).click();
+  await page.getByRole('combobox', { name: 'Deployment mode' }).selectOption('self_hosted');
+  await page.getByRole('textbox', { name: 'Search catalog' }).fill('Qwen2.5-7B-Instruct');
+  await page.getByRole('button', { name: 'Use Qwen2.5-7B-Instruct', exact: true }).click();
+  await page.getByRole('button', { name: '6. Pipeline & Infra Sizing' }).click();
+  await expect(page.getByRole('combobox', { name: 'Reference cloud GPU instance' }).locator('option[value="g7e.2xlarge"]')).toHaveCount(1);
+  await page.getByRole('combobox', { name: 'Reference cloud GPU instance' }).selectOption('g7e.2xlarge');
+  await page.getByRole('button', { name: 'Calculate and save scenario' }).click();
+  await expect(page.getByRole('meter', { name: 'Peak VRAM usage in GiB' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'GPU pools and supporting platform' })).toBeVisible();
 });

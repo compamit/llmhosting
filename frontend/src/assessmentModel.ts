@@ -1,5 +1,6 @@
 import type { WorkloadEvidenceLink } from './WorkloadEvidence';
 import type { HostingPolicy } from './components/LineageDetails';
+import type { EstateInput, EstateResult } from './components/EstateWorkspace';
 
 export type Mode = 'managed_api' | 'managed_endpoint' | 'self_hosted';
 export interface DemandCase {
@@ -8,6 +9,7 @@ export interface DemandCase {
   observed_work_units?: number | null; turns_per_work_unit?: number;
   observed_ttft_ms?: number | null; observed_tpot_ms?: number | null;
   cache_hit_rate: number; service_seconds: number; burst_multiplier: number;
+  prompt_cache_read_fraction?: number; prompt_cache_write_fraction?: number;
   system_tokens: number; user_tokens: number; tool_tokens: number; history_tokens: number;
   retrieval_tokens: number; generation_tokens: number;
 }
@@ -24,13 +26,18 @@ export interface PlanInputs {
   estimated_calls_per_replica_second: number; parameters_b: number; weight_bits: number;
   gpu_memory_gib: number; kv_bytes_per_token: number; headroom_fraction: number; runtime_gib: number;
   attention_layers?: number | null; kv_heads?: number | null; head_dimension?: number | null;
+  attention_type?: 'mha' | 'gqa' | 'mla'; d_kv_latent?: number | null; d_rope?: number | null;
+  active_params_b?: number | null; gpu_bandwidth_gbps?: number | null; gpu_prefill_tflops?: number | null;
+  bandwidth_efficiency?: number | null; compute_efficiency?: number | null;
   kv_element_bytes?: number; weight_overhead_factor?: number; sequence_slots_per_replica?: number | null;
   private_request_fraction?: number;
   cpu_seconds_per_call: number; ram_gib_per_replica: number; active_hours_per_month: number;
   gpu_billed_hours_per_month: number; task_success_rate: number; ttft_slo_ms: number;
   tpot_slo_ms: number; month_one_adoption: number; ramp_months: number; one_time_usd: number;
   components: Component[];
+  estate?: EstateInput | null;
   input_usd_per_million: number | null; output_usd_per_million: number | null; gpu_usd_per_hour: number | null;
+  cache_read_usd_per_million?: number | null; cache_write_usd_per_million?: number | null;
 }
 
 export interface CaseResult {
@@ -38,13 +45,16 @@ export interface CaseResult {
   input_tokens: number; output_tokens: number; context_tokens: number;
   requests_per_minute: number; tokens_per_minute: number;
   monthly_usd: number | null; cost_per_successful_task: number | null; cumulative_usd?: number[];
-  infrastructure: { kv_cache_gib?: number; weights_gib?: number; planned_host_vcpu?: number; planned_host_ram_gib?: number };
+  infrastructure: { kv_cache_gib?: number; weights_gib?: number; planned_host_vcpu?: number; planned_host_ram_gib?: number;
+    runtime_gib?: number; usable_vram_gib?: number; memory_sequence_slots?: number | null;
+    decode_weight_bandwidth_tps?: number; prefill_compute_ms?: number; compute_bottleneck?: boolean };
 }
 export interface Result {
   cases: CaseResult[];
   sizing: { active_replicas: number; planned_replicas: number; gpus_per_replica: number; total_gpus: number };
   components: Component[];
   monthly_cost_range_usd: [number, number] | null; price_basis: string; assumptions: string[];
+  estate?: EstateResult;
 }
 export interface Assessment {
   version_id: string; label: string;
@@ -67,6 +77,8 @@ export interface Readiness {
   ready: boolean; revision: number; gates: Record<string, boolean>; scenarios: Record<string, boolean>;
   measurements: Measurement[]; priced_result: Result | null;
   hosting_policy?: HostingPolicy;
+  benchmark_grade?: 'A' | 'B' | 'C' | null;
+  benchmark_scorecards?: Record<string, { grade: 'A' | 'B' | 'C'; checks: Record<string, boolean | null> }>;
 }
 
 export const gateNames: Record<string, string> = {

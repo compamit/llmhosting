@@ -1,16 +1,18 @@
 import { artifactPath } from '../api';
 import { currency, formatNumber } from '../assessmentModel';
+import { EstateSummary, type EstateResult } from './EstateWorkspace';
 
 export type Citation = { file_name: string; locator: Record<string, unknown>; excerpt?: string; artifact_id?: string };
 export type HostingPolicy = { pending: boolean; violations: { message: string; sources: Citation[] }[]; sources: Citation[] };
 type Values = Record<string, string | number>;
 export type Lineage = {
   revision: number; stale: boolean; policy: HostingPolicy;
+  estate?: { outputs: EstateResult };
   links: { source: string; target: string; label: string }[];
   cases: {name: string; inputs: Values; outputs: Values; evidence: {
     field: string; label: string; status: string; workload?: string; basis?: string; sources: Citation[];
   }[]}[];
-  sizing: { depends_on: string[]; inputs: Values; outputs: Values };
+  sizing: { depends_on: string[]; inputs: Values; outputs: Values; peak_replica?: Record<string, string | number | boolean | null> };
   cost: { depends_on: string[]; formula: string; inputs: Values; price_basis: string;
     components: {name: string; quantity: number; monthly_usd: number}[]; price?: { id: string; source: string };
     catalog_reference?: { price_source: string; observed_on: string } };
@@ -50,6 +52,8 @@ export default function LineageDetails({ trail, step, workspace }: { trail: Line
         <h3>Serving configuration and capacity</h3>
         <p>Depends on {trail.sizing.depends_on.join(' and ')}.</p>
         <ValuesList values={trail.sizing.inputs} /><ValuesList values={trail.sizing.outputs} />
+        {trail.sizing.peak_replica && <ValuesList values={Object.fromEntries(Object.entries(trail.sizing.peak_replica)
+          .filter((entry): entry is [string, string | number] => typeof entry[1] === 'number' || typeof entry[1] === 'string'))} />}
       </>}
       {step === 8 && <>
         <h3>Monthly cost calculation</h3>
@@ -76,6 +80,7 @@ export default function LineageDetails({ trail, step, workspace }: { trail: Line
           <CitationList sources={entry.sources} workspace={workspace} />
         </div>) : <p>This case uses scenario inputs without attached citations.</p>}
       </details>)}
+      {trail.estate && [3, 6, 8].includes(step) && <EstateSummary result={trail.estate.outputs} step={step} />}
     </>}
   </section>;
 }

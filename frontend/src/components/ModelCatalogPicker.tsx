@@ -7,6 +7,9 @@ export type CatalogModel = { model_id: string; sku: string; provider: string; ti
   context_tokens: number; parameters_b: number | null; region: string | null; billing_model: string; bf16_weight_gib: number | null;
   source_url: string; usd_input_per_million: number | null; usd_output_per_million: number | null;
   attention_layers: number | null; kv_heads: number | null; head_dimension: number | null;
+  attention_type: 'mha' | 'gqa' | 'mla'; d_kv_latent: number | null; d_rope: number | null;
+  usd_cache_read_per_million: number | null; usd_cache_write_per_million: number | null;
+  processing_tier: string | null; serving_role: string;
   weight_access: string; commercial_terms: string; active_params_b: number | null;
   architecture_source: string | null;
   observed_on: string | null; price_source: string | null };
@@ -50,7 +53,7 @@ export function ModelCatalogPicker({ open, mode, onClose, onSelect, preferredTie
         {[...models].sort((a, b) => Number(b.tier === preferredTier) - Number(a.tier === preferredTier)).map((model) =>
           <li key={model.sku} className="glass-panel panel-body">
             <strong>{model.model_id}</strong>
-            <p>{model.provider} · {model.tier} · {model.license} · {model.context_tokens.toLocaleString()} tokens</p>
+            <p>{model.provider} · {model.tier} · {model.serving_role.replaceAll('_', ' ')} · {model.license} · {model.context_tokens.toLocaleString()} tokens</p>
             <p>{model.weight_access.replaceAll('_', ' ')} · {model.commercial_terms.replaceAll('_', ' ')}
               {model.active_params_b != null && ` · ${model.active_params_b}B active parameters`}</p>
             <p>{model.region ?? 'Verify deployment region'} · {model.billing_model.replaceAll('-', ' ')}
@@ -58,6 +61,10 @@ export function ModelCatalogPicker({ open, mode, onClose, onSelect, preferredTie
             {model.usd_input_per_million !== null && model.usd_output_per_million !== null ?
               <p>${model.usd_input_per_million} input / ${model.usd_output_per_million} output per million tokens
                 {model.observed_on && ` · ${model.observed_on}`}</p> : <p>Price requires a provider quote or planning rate.</p>}
+            {model.usd_cache_read_per_million != null && <p>
+              ${model.usd_cache_read_per_million} cache read
+              {model.usd_cache_write_per_million != null && ` / $${model.usd_cache_write_per_million} cache write`}
+              {' '}per million tokens{model.processing_tier && ` · ${model.processing_tier.replaceAll('_', ' ')}`}</p>}
             <Button component="a" href={model.source_url} target="_blank" rel="noreferrer">Model source</Button>
             {model.architecture_source && <Button component="a" href={model.architecture_source} target="_blank" rel="noreferrer">Architecture</Button>}
             {model.price_source && <Button component="a" href={model.price_source} target="_blank" rel="noreferrer">Provider details</Button>}

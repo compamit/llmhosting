@@ -1,9 +1,9 @@
 import { createTheme } from '@mui/material/styles';
 
 export const spatialTokens = {
-  canvas: '#0B0F17', chrome: 'rgba(13, 19, 33, 0.80)',
+  canvas: '#060D1A', chrome: 'rgba(9, 22, 34, 0.88)',
   glass: 'linear-gradient(145deg, rgba(24, 39, 57, .84), rgba(15, 23, 42, .72))',
-  data: '#0F172A', blur: 'blur(16px) saturate(145%)',
+  data: '#0F172A', blur: 'blur(12px) saturate(125%)',
   border: 'rgba(148, 163, 184, .22)', accent: '#67E8F9', muted: '#A6B5C7',
   gradient: 'linear-gradient(120deg, #08758B, #5741B8)',
   provenance: {

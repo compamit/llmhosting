@@ -3,6 +3,7 @@ import { Alert, Button, Chip } from '@mui/material';
 import { FileSearch, RefreshCw } from 'lucide-react';
 import { artifactPath, describeError, request } from './api';
 import type { DemandCase, PlanInputs } from './assessmentModel';
+import { estateWorkloadFromPlan } from './components/EstateWorkspace';
 
 type Source = {
   kind: 'brief' | 'artifact';
@@ -104,6 +105,24 @@ export function WorkloadEvidence({ workspaceId, versionId, inputs, onApply, evid
     setNotice('Business volume and its source window were applied to all three demand cases. Review turns per unit, then calculate to save.');
   }
 
+  function addEstateVolume(bundle: NonNullable<Proposal['observed_workloads']>[number]) {
+    const estate = inputs.estate;
+    if (!estate || readOnly || estate.workloads.length >= 30) return;
+    const base = (bundle.workload || bundle.scope || `${bundle.unit} workload`).slice(0, 90);
+    let name = base;
+    let suffix = 2;
+    while (estate.workloads.some((item) => item.name === name)) name = `${base} ${suffix++}`;
+    const workload = estateWorkloadFromPlan(inputs, name, estate.pools[0].name);
+    for (const field of bundle.fields) {
+      const [scenario, key] = field.path.split('.');
+      const demand = workload.cases.find((item) => item.name === scenario);
+      if (demand && (key === 'observed_work_units' || key === 'interval_seconds')) demand[key] = field.options[0].value;
+    }
+    onApply({ ...inputs, estate: { ...estate, workloads: [...estate.workloads, { ...workload,
+      driver_type: 'fixed_estate', observed_bundle_id: bundle.id, citation: bundle.file_name }] } }, {});
+    setNotice('Added the fixed workload and its source window to the estate. Calculate to save the citation links.');
+  }
+
   return <section className="glass-panel panel-body assessment-panel">
     <div className="workload-proposal-heading">
       <div><h2>Evidence-backed workload proposal</h2>
@@ -123,6 +142,9 @@ export function WorkloadEvidence({ workspaceId, versionId, inputs, onApply, evid
             {bundle.workload && ` · ${bundle.workload}`} · {bundle.file_name}
             {bundle.scope && ` · ${bundle.scope}`} · {bundle.window_basis} per observation</span>
           {!readOnly && <Button onClick={() => applyBusinessVolume(bundle.fields)}>Use this volume</Button>}
+          {!readOnly && inputs.estate && <Button onClick={() => addEstateVolume(bundle)}
+            disabled={inputs.estate.workloads.length >= 30
+              || inputs.estate.workloads.some((item) => item.observed_bundle_id === bundle.id)}>Add cited volume to estate</Button>}
         </div>)}
       </section>}
       {proposal.capabilities.length > 0 && <div className="workload-capabilities" aria-label="Capabilities suggested from solution brief">

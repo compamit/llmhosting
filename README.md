@@ -267,6 +267,29 @@ Markdown, Word, and PDF exports reflect the selected version and optional
 comparison. Preliminary exports label estimates and missing prices. Approved
 exports cite the pricing and readiness evidence pinned to the approval event.
 
+## Right-sizing workbench
+
+- **Demand & service levels** opens the estate composer in Step 3. Add a cited
+  business volume as a fixed workload, or configure a per-user workload. Its
+  observation window and field-level sources are saved with the scenario.
+  A pool assumes its selected models are resident on each node and spreads the
+  modeled concurrent KV cache across its active nodes.
+- **Models & GPU sizing** opens Steps 5–6. Select the accelerator or provider
+  instance, then calculate to see peak weights, KV cache, runtime allocation and
+  usable VRAM per replica. The optional bandwidth and prefill fields estimate
+  model-kernel limits for comparison with measured results.
+- **Benchmark & resilience** opens Step 7. Download the vendor bundle template,
+  choose `aiperf`, `genai_perf` or `vllm` per run, paste the report as the
+  `artifact` string, and fill measured scope fields from the test records.
+  Grade A requires each of the five checks to pass for required scenarios.
+  Grade B indicates missing comparable token throughput or goodput evidence
+  with all supplied checks passing. Grade C flags a failed check or scenario.
+- **Cost & approval** shows the estate capacity step changes, supporting platform,
+  regional options and 36-month cloud-versus-kit costs when supplied. Regional
+  eligibility uses the submitted reviewed policies. AWS SKUs supply hardware
+  specifications. AWS and HPE cost estimates use entered rates or quotations.
+  Estate results remain preliminary under the single-deployment approval contract.
+
 ## Verification
 
 ```powershell
@@ -276,7 +299,7 @@ exports cite the pricing and readiness evidence pinned to the approval event.
 Set `TEST_DATABASE_URL` to a disposable PostgreSQL 16 database initialized with
 all migrations to run the workspace, session, evidence, and PostgreSQL graph tests.
 `./scripts/local.ps1 test -TestNeo4j` also starts a disposable Neo4j instance
-and runs the same graph tests against both providers.
+and runs the browser suite with Neo4j active.
 
 Use `npm.cmd run build` in `frontend` for type-checking and a production bundle.
 Run `npm.cmd run test:e2e` against an isolated API, worker, and test database with

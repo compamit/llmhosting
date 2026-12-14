@@ -241,3 +241,133 @@ progress { display: block; width: 100%; max-width: 100px; accent-color: #52d8eb;
 @media (max-width: 760px) {
   .stress-grid, .kpi-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Right-sizing stage navigation and memory breakdown */
+.project {
+  background: radial-gradient(ellipse at 82% 1%, #0c393a 0%, transparent 47%), var(--canvas);
+}
+.plinth-stepper {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: .55rem;
+  padding: .65rem;
+  margin: 0 0 1.1rem;
+  border: 1px solid #3b6472;
+  border-radius: .85rem;
+  background: linear-gradient(118deg, #11273a, #123530);
+  box-shadow: inset 0 -4px #0a1927, 0 5px 14px #05121c75;
+}
+.plinth-stepper button {
+  --stage: #85eaf6;
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  min-height: 3rem;
+  padding: .5rem .55rem;
+  background: #0c1c2a;
+  color: #e0eff6;
+  border: 1px solid #3a5365;
+  border-radius: .5rem;
+  text-align: left;
+  line-height: 1.25;
+  font: 650 .82rem/1.25 Inter, system-ui, sans-serif;
+  cursor: pointer;
+}
+.plinth-stepper [data-tone="emerald"] { --stage: #80e8ba; }
+.plinth-stepper [data-tone="amber"] { --stage: #ffcf7b; }
+.plinth-stepper [aria-current="step"] {
+  border-color: var(--stage);
+  background: #183745;
+  box-shadow: inset 0 -2px var(--stage);
+}
+.plinth-stepper button:hover { border-color: var(--stage); }
+.plinth-icon {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  flex-shrink: 0;
+  color: var(--stage);
+  border-radius: .45rem;
+  background: #0a2232;
+}
+.plinth-arrow { margin-left: auto; color: var(--stage); flex-shrink: 0; }
+.vram-gauge {
+  --vram-weights: #67e8f9;
+  --vram-cache: #fbbf67;
+  --vram-runtime: #a5a1fc;
+  border: 1px solid #3b566b;
+  background: #0e2231;
+  border-radius: .7rem;
+  padding: .9rem;
+  margin: 0 0 1rem;
+}
+.vram-gauge header { display: flex; align-items: center; gap: .6rem; color: #a7edf7; }
+.vram-gauge h3 { color: #edf7ff; margin: 0 0 .2rem; font-size: .93rem; }
+.vram-gauge strong { font-variant-numeric: tabular-nums; }
+.vram-gauge-track { display: flex; overflow: hidden; height: .88rem; margin-top: .8rem; background: #25394b; border-radius: 1rem; }
+.vram-gauge-track span + span { box-shadow: inset 2px 0 #102434; }
+.vram-gauge ul { display: flex; flex-wrap: wrap; gap: .4rem 1rem; margin: .85rem 0 .3rem; padding: 0; list-style: none; }
+.vram-gauge li { display: flex; gap: .38rem; align-items: center; color: #e7f0f6; font-size: .78rem; }
+.vram-gauge li i { height: .55rem; width: .55rem; border-radius: 50%; }
+.vram-gauge p { margin: .55rem 0 0; font-size: .82rem; }
+.vram-gauge .vram-warning { color: #ffcb85; }
+@media (max-width: 1080px) {
+  .plinth-arrow { display: none; }
+}
+@media (max-width: 760px) {
+  .plinth-stepper { display: flex; overflow-x: auto; }
+  .plinth-stepper button { flex: 0 0 auto; }
+}
+@media print {
+  .project, .project-main, .glass-panel, .vram-gauge { background: #fff !important; color: #0f172a !important; box-shadow: none !important; backdrop-filter: none !important; }
+  .project-main :is(p,h1,h2,h3,td,th,li), .vram-gauge header { color: #0f172a !important; }
+  .project-bar, .side-nav, .plinth-stepper { display: none !important; }
+  .project { display: block !important; }
+  .project-main { overflow: visible !important; padding: 0 !important; }
+}
+
+.concept-graph { border: 1px solid #3b5267; border-radius: .75rem; background: #081b2b; margin-top: .75rem; }
+.concept-toolbar, .concept-legend, .concept-selection { display: flex; gap: .65rem; flex-wrap: wrap; align-items: center; padding: .75rem; }
+.concept-toolbar { border-bottom: 1px solid #3b5267; }
+.concept-toolbar label { display: flex; align-items: center; gap: .4rem; }
+.concept-toolbar input, .concept-toolbar select, .concept-graph button {
+  color: #f0f7fd; background: #13293c; border: 1px solid #537189; border-radius: .35rem; padding: .4rem .55rem; font: inherit;
+}
+.concept-toolbar select { max-width: min(20rem, 100%); }
+.concept-viewport { position: relative; }
+.concept-viewport canvas {
+  display: block; width: 100%; height: clamp(21rem, 50vh, 38rem); touch-action: none; cursor: grab;
+  background: radial-gradient(ellipse, #103c45, #0a1e30 64%, #071827);
+}
+.concept-viewport canvas:active { cursor: grabbing; }
+.concept-hud { position: absolute; z-index: 1; top: .6rem; left: .65rem; display: flex; gap: .25rem; }
+.concept-hud button { display: grid; place-items: center; }
+.concept-graph button:not(:disabled) { cursor: pointer; }
+.concept-graph button:disabled { opacity: .62; }
+.concept-legend { justify-content: flex-end; font-size: .78rem; color: #c8dceb; border-top: 1px solid #3b5267; }
+.concept-legend span { display: inline-flex; align-items: center; gap: .3rem; }
+.concept-legend i { display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; }
+.concept-legend .suggested-key { width: .9rem; height: 0; border-radius: 0; border-top: 2px dashed #c1d3e6; }
+.concept-selection { border-top: 1px solid #3b5267; font-size: .85rem; }
+
+.estate-editor h2, .estate-editor summary { display: flex; gap: .45rem; align-items: center; }
+.estate-editor summary::before { content: '+'; color: var(--accent); margin-right: .25rem; }
+.estate-editor details[open] > summary::before { content: '−'; }
+.estate-editor details { border-top: 1px solid var(--border); padding: .6rem 0; }
+.estate-editor .assessment-form { margin: .75rem 0; }
+.estate-site { display: block; color: var(--muted); }
+
+.benchmark-check { display: contents; }
+
+.topology-hub-spoke { margin: .8rem 0; }
+.topology-entry { display: grid; justify-content: center; gap: .75rem; margin-bottom: .95rem; }
+.topology-entry .topology-node, .topology-spokes .topology-node { position: relative; }
+.topology-entry .topology-node::after, .topology-spokes .topology-node::before {
+  content: ''; width: 1px; height: .8rem; position: absolute; left: 50%; background: #6db4bd; pointer-events: none;
+}
+.topology-entry .topology-node::after { bottom: -.8rem; }
+.topology-spokes .topology-node::before { top: -.8rem; }
+.topology-spokes {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: .75rem; padding-top: .7rem; border-top: 1px solid #6db4bd;
+}
